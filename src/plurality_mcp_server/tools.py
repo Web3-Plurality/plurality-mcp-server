@@ -1271,7 +1271,8 @@ def register_tools(mcp_app):
                 return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
 
             d = resp.json() or {}
-            new_id = d.get("newContextId") or d.get("contextId") or "?"
+            # The backend returns the queued copy as {"context": {...}}.
+            new_id = (d.get("context") or {}).get("contextId") or d.get("newContextId") or d.get("contextId") or "?"
             return (
                 f"Copy queued. New context {new_id} created in target bucket {target_bucket_id}. "
                 f"It will become searchable once the embedding worker finishes."
