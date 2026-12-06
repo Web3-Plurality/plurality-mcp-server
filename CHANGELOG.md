@@ -1,3 +1,10 @@
+## [1.5.3](https://github.com/Web3-Plurality/plurality-mcp-server/compare/v1.5.2...v1.5.3) (2026-12-06)
+
+
+### Bug Fixes
+
+* **copy_context:** report the new context id ([5ce5cf3](https://github.com/Web3-Plurality/plurality-mcp-server/commit/5ce5cf31d3d43a4f6cd531f162fd6aeb81f098b4))
+
 ## [1.5.2](https://github.com/Web3-Plurality/plurality-mcp-server/compare/v1.5.1...v1.5.2) (2026-08-30)
 
 
