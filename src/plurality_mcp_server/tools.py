@@ -229,6 +229,11 @@ def register_tools(mcp_app):
         Use this to discover which contexts contain relevant information,
         then use read_context to get the full content.
 
+        CREDITS — each search uses a small fixed number of the user's credits
+        (more than a list or a read). Run one well-phrased search instead of
+        several near-identical ones, and if the previews already answer the
+        question, skip the follow-up read_context.
+
         LANGUAGE — IMPORTANT: The semantic index is English-optimized. It is
         reliable ONLY for English queries. If the user's query is in any other
         language (e.g. German, French, Spanish, Chinese, Arabic), DO NOT rely on
@@ -321,6 +326,12 @@ def register_tools(mcp_app):
         all content.
         Use this after finding an item via list_items_in_memory_bucket or search_memory.
 
+        CREDITS — each call uses a small fixed number of the user's credits.
+        Read an item when its content is needed for the task, not to confirm
+        a save you just made, and do not re-read an item whose content is
+        already in this conversation unless you are about to edit or delete
+        it (those tools need a fresh updatedAt).
+
         Args:
             context_id: The ID of the context/item to read.
             start_chunk: Chunk index to start reading from (default: 0).
@@ -392,6 +403,7 @@ def register_tools(mcp_app):
         content: str,
         title: Optional[str] = None,
         source_platform: str = "unknown",
+        description: Optional[str] = None,
     ) -> str:
         """
         Save text content to a specific memory bucket.
@@ -401,13 +413,32 @@ def register_tools(mcp_app):
         2. Ask the user which bucket to save to, or offer to create a new one
         3. If the user wants a new bucket, call create_memory_bucket first
 
+        CREDITS — most of what a save costs the user is generating the title
+        and description. Keep saves cheap for the user:
+        - Pass BOTH `title` and `description` yourself. You already know what
+          the content is, and a save with both costs the minimum of 3 credits
+          at any size.
+        - To correct or extend something already saved, update that item with
+          replace_context_content instead of saving a second copy. An edit
+          that changes less than half of the text costs the minimum of 3
+          credits.
+        - Put related notes from one task into one item instead of saving many
+          small items.
+        - The response below confirms the save and returns the contextId. Do
+          not call read_context or search_memory afterwards just to verify it;
+          those calls use credits too.
+
         Args:
             profile_id: The ID of the memory bucket to save to (required).
             content: The text content to save.
-            title: Optional custom title for this memory. If not provided, a title
-                   is generated automatically from the content.
+            title: A short title for this memory (2 to 6 words). If not provided,
+                   one is generated automatically from the content.
             source_platform: The name of this MCP client platform
                              (e.g. "claude", "chatgpt", "cursor").
+            description: A summary of the content shown in the user's memory list:
+                         3 to 5 short bullet points, each on its own line starting
+                         with "• ", in the same language as the content. Max 1000
+                         characters. If not provided, one is generated automatically.
         """
         token = current_token.get()
         if not token:
@@ -427,6 +458,11 @@ def register_tools(mcp_app):
             filename = f"{title}.txt" if title else f"MCP saved text - {ts}.txt"
             files = {"file": (filename, content_bytes, "text/plain")}
             form = {"profileId": profile_id}
+            # Same rule as the inline path: title + description together let the
+            # backend skip the LLM call, so the save costs only the minimum charge.
+            if title and title.strip() and description and description.strip():
+                form["title"] = title.strip()
+                form["description"] = description.strip()
             upload_resp = await http_client.post(
                 f"{BACKEND_API_URL}/ai/context/upload-file",
                 files=files,
@@ -473,6 +509,10 @@ def register_tools(mcp_app):
             }
             if title:
                 body["title"] = title
+            # Title + description together let the backend skip the LLM call that
+            # would otherwise generate them, which is nearly all of the credit cost of a save.
+            if description and description.strip():
+                body["description"] = description.strip()
 
             resp = await http_client.post(
                 f"{BACKEND_API_URL}/ai/context/add-raw-context",
@@ -514,6 +554,7 @@ def register_tools(mcp_app):
         chat_history: List[ChatMessage],
         title: Optional[str] = None,
         source_platform: str = "unknown",
+        description: Optional[str] = None,
     ) -> str:
         """
         Save a conversation (chat history) to a specific memory bucket.
@@ -523,6 +564,13 @@ def register_tools(mcp_app):
         2. Ask the user which bucket to save to, or offer to create a new one
         3. If the user wants a new bucket, call create_memory_bucket first
 
+        CREDITS — most of what a save costs the user is generating the title
+        and description. Pass BOTH `title` and `description` yourself (you
+        already know what the conversation was about) and the save costs the
+        minimum of 3 credits. Use this tool when the user asks to keep the
+        conversation itself; when they only want the outcome kept (a
+        decision, a summary, a piece of text), use save_memory.
+
         Args:
             profile_id: The ID of the memory bucket to save to (required).
             chat_history: List of chat messages, each with 'role' ("user" or "assistant")
@@ -531,6 +579,10 @@ def register_tools(mcp_app):
                    is generated automatically from the conversation content.
             source_platform: The name of this MCP client platform
                              (e.g. "claude", "chatgpt", "cursor").
+            description: A summary of the conversation shown in the user's memory
+                         list: 2 to 3 plain sentences in the language of the
+                         conversation. Max 1000 characters. If not provided, one
+                         is generated automatically.
         """
         token = current_token.get()
         if not token:
@@ -544,6 +596,10 @@ def register_tools(mcp_app):
             }
             if title:
                 body["title"] = title
+            # Title + description together let the backend skip the LLM call that
+            # would otherwise generate them, which is nearly all of the credit cost of a save.
+            if description and description.strip():
+                body["description"] = description.strip()
 
             resp = await http_client.post(
                 f"{BACKEND_API_URL}/ai/context/add-chat-context",
@@ -624,9 +680,8 @@ def register_tools(mcp_app):
     ) -> str:
         """
         Update only the title and/or description of a context item.
-        Does NOT modify content. Free, instant. To change content, you would need
-        to overwrite the item by reading it, modifying the text, and saving the
-        result back (no replace tool exists yet in v1).
+        Does NOT modify content. Instant, costs 1 credit. To change content, use
+        replace_context_content.
 
         BEFORE calling this tool, call read_context(context_id) to fetch the
         current state and updatedAt. Do not rely on data from earlier in this
@@ -851,9 +906,13 @@ def register_tools(mcp_app):
         read_context to get the current content, then call this with
         the combined text (old + new).
 
-        Re-embedding charges credits proportional to the new content size.
-        On embedding failure, no credits are charged and the original
-        content remains intact.
+        CREDITS — an edit that changes less than half of the text keeps the
+        existing description and costs the minimum of 3 credits. When more
+        than half of the text changes, a new description is generated, which
+        costs more. Prefer this tool over save_memory when the user corrects
+        or extends an item that already exists: it avoids a duplicate item
+        and is usually the cheaper call. On embedding failure, no credits are charged and the
+        original content remains intact.
 
         BEFORE calling this tool, call read_context(context_id) to fetch
         the current state and updatedAt. Do not rely on data from earlier
@@ -1479,12 +1538,12 @@ def register_tools(mcp_app):
         original bucket is untouched.
 
         Heavy on storage and credits: duplicating an N-MB bucket consumes N
-        MB on the owner's plan and may trigger re-embedding charges
-        proportional to content size.
+        MB on the owner's plan, and costs 1 credit for every item copied
+        (a 200-item bucket costs 200 credits).
 
         Always confirm with the user before calling. Say roughly: "This
         bucket has K items totaling M MB. Duplicating creates a fresh
-        bucket with the same content. Proceed?" — pulling K and M from
+        bucket with the same content and uses K credits. Proceed?" — pulling K and M from
         get_user_memory_buckets if you don't already have them. Only call
         after explicit yes.
 
@@ -1526,9 +1585,11 @@ def register_tools(mcp_app):
                 return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
 
             d = resp.json() or {}
-            new_bid = d.get("newProfileId") or (d.get("profile") or {}).get("id") or "?"
-            resolved_name = d.get("newName") or (d.get("profile") or {}).get("profileName") or (new_name.strip() if new_name else "?")
-            queued = d.get("queuedCount") or d.get("eligibleCount")
+            # The backend answers {bucket: {id, name, itemCount}, queuedAsync: [...], ...}.
+            bucket = d.get("bucket") or {}
+            new_bid = bucket.get("id") or "?"
+            resolved_name = bucket.get("name") or (new_name.strip() if new_name else "?")
+            queued = len(d.get("queuedAsync") or []) or bucket.get("itemCount")
             queued_str = f" Queuing {queued} item(s) to copy in the background." if queued else ""
             return (
                 f"Duplication started. New bucket {resolved_name!r} (id: {new_bid}) created.{queued_str} "

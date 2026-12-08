@@ -198,7 +198,7 @@ uv run uvicorn main:mcp_server --host 0.0.0.0 --port 5051 --reload
 
 ```bash
 # Health check (direct)
-curl http://localhost:5051/mcp/health
+curl http://localhost:5051/health
 
 # OAuth metadata (via Traefik)
 curl http://localhost:5050/.well-known/oauth-protected-resource

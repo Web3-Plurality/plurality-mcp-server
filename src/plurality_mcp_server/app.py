@@ -1,6 +1,8 @@
 import asyncio
 
 from mcp.server.fastmcp import FastMCP
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from plurality_mcp_server.auth import JWTAuthMiddleware, prewarm_jwks
 from plurality_mcp_server.tools import register_tools
 
@@ -15,6 +17,15 @@ mcp_app = FastMCP(
     port=5051,
 )
 register_tools(mcp_app)
+
+
+# Liveness probe. Unauthenticated (the auth middleware exempts /health) and
+# touches nothing downstream, so it answers even when the backend or Hydra is
+# down: it reports that this process is up, not that the whole stack is.
+@mcp_app.custom_route("/health", methods=["GET"])
+async def health(_request: Request) -> JSONResponse:
+    return JSONResponse({"status": "ok", "service": "plurality-mcp-server"})
+
 
 # ── ASGI app (Starlette under the hood) ──
 mcp_server = mcp_app.streamable_http_app()
