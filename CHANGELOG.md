@@ -1,3 +1,10 @@
+# [1.6.0](https://github.com/Web3-Plurality/plurality-mcp-server/compare/v1.5.3...v1.6.0) (2026-12-08)
+
+
+### Features
+
+* **server:** add unauthenticated /health endpoint and improve tools docs + save metadata handling ([7363737](https://github.com/Web3-Plurality/plurality-mcp-server/commit/73637378221ac54f8b1958a7c47b333ffb705195))
+
 ## [1.5.3](https://github.com/Web3-Plurality/plurality-mcp-server/compare/v1.5.2...v1.5.3) (2026-12-06)
 
 
