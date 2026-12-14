@@ -2,15 +2,17 @@ import asyncio
 
 from mcp.server.fastmcp import FastMCP
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 from plurality_mcp_server.auth import JWTAuthMiddleware, prewarm_jwks
+from plurality_mcp_server.config import OPENAI_APPS_CHALLENGE
 from plurality_mcp_server.tools import register_tools
 
 # ── MCP app ──
-# host="0.0.0.0" for container networking; transport security is disabled
-# because JWT auth middleware is the real security gate.
+# host="0.0.0.0" for container networking. Authentication is enforced by the
+# JWT/PAT auth middleware wrapped around the ASGI app below.
+# `name` is what clients see in serverInfo; it does not affect the /mcp path.
 mcp_app = FastMCP(
-    name="mcp",
+    name="AI Context Flow",
     stateless_http=True,
     json_response=True,
     host="0.0.0.0",
@@ -25,6 +27,16 @@ register_tools(mcp_app)
 @mcp_app.custom_route("/health", methods=["GET"])
 async def health(_request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "service": "plurality-mcp-server"})
+
+
+# OpenAI plugin domain verification. OpenAI fetches this path and expects the
+# exact challenge token from the plugin portal as plain text. Unauthenticated
+# (the auth middleware exempts /.well-known/*).
+@mcp_app.custom_route("/.well-known/openai-apps-challenge", methods=["GET"])
+async def openai_apps_challenge(_request: Request) -> PlainTextResponse:
+    if not OPENAI_APPS_CHALLENGE:
+        return PlainTextResponse("not configured", status_code=404)
+    return PlainTextResponse(OPENAI_APPS_CHALLENGE.strip())
 
 
 # ── ASGI app (Starlette under the hood) ──
@@ -54,10 +66,9 @@ async def _app_with_jwks_prewarm(scope, receive, send):
         path = scope.get("path", "?")
         method = scope.get("method", "?")
         headers = {k.decode(): v.decode() for k, v in scope.get("headers", [])}
-        host = headers.get("host", "?")
+        # Never log any part of the Authorization header (PATs/JWTs).
         has_auth = "authorization" in headers
-        auth_preview = headers["authorization"][:30] + "..." if has_auth else "NONE"
-        print(f"[REQ] {method} {path} | host={host} | auth={auth_preview}", flush=True)
+        print(f"[REQ] {method} {path} | auth={'present' if has_auth else 'none'}", flush=True)
 
         # Capture the response status
         async def _send_wrapper(message):

@@ -160,9 +160,10 @@ class JWTAuthMiddleware:
                     timeout=5.0,
                 )
             except httpx.RequestError as e:
+                print(f"[AUTH-PAT] PAT verification request failed: {type(e).__name__}: {e}", flush=True)
                 await self._send_json_error(scope, receive, send, 502, {
                     "error": "pat_verify_failed",
-                    "message": f"Failed to verify PAT with backend: {str(e)}",
+                    "message": "Authentication service unavailable. Retry shortly.",
                 })
                 return
 
@@ -188,7 +189,7 @@ class JWTAuthMiddleware:
                 return
 
             user_id = info.get("user_id", "")
-            print(f"[AUTH-PAT] {method} {path} | user={user_id} | token=...{token[-8:]}", flush=True)
+            print(f"[AUTH-PAT] {method} {path} | user={user_id}", flush=True)
             current_token.set(token)
             current_user_id.set(user_id)
             await self.app(scope, receive, send)
@@ -207,7 +208,7 @@ class JWTAuthMiddleware:
                 }, {"WWW-Authenticate": f'Bearer error="insufficient_scope", scope="mcp:tools", resource_metadata="{MCP_RESOURCE_URL}/.well-known/oauth-protected-resource"'})
                 return
 
-            print(f"[AUTH] {method} {path} | user={user_id} | token=...{token[-8:]}", flush=True)
+            print(f"[AUTH] {method} {path} | user={user_id}", flush=True)
 
             # Set per-request context for tool functions
             current_token.set(token)
@@ -226,12 +227,14 @@ class JWTAuthMiddleware:
                 "message": f"Token validation failed: {str(e)}",
             }, {"WWW-Authenticate": f'Bearer error="invalid_token", resource_metadata="{MCP_RESOURCE_URL}/.well-known/oauth-protected-resource"'})
         except httpx.RequestError as e:
+            print(f"[AUTH] JWKS fetch failed: {type(e).__name__}: {e}", flush=True)
             await self._send_json_error(scope, receive, send, 502, {
                 "error": "JWKS fetch failed",
-                "message": f"Failed to fetch JWKS from Hydra: {str(e)}",
+                "message": "Authentication service unavailable. Retry shortly.",
             })
         except Exception as e:
+            print(f"[AUTH] Unexpected authentication error: {type(e).__name__}: {e}", flush=True)
             await self._send_json_error(scope, receive, send, 500, {
                 "error": "Authentication error",
-                "message": f"Unexpected error during authentication: {str(e)}",
+                "message": "Unexpected authentication error.",
             })

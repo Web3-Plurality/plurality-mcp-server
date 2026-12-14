@@ -9,6 +9,9 @@ import httpx
 MCP_RESOURCE_URL = os.getenv("MCP_RESOURCE_URL", "http://localhost:5050")
 HYDRA_ISSUER = os.getenv("HYDRA_ISSUER", "http://localhost:5050")
 BACKEND_API_URL = os.getenv("BACKEND_API_URL", "http://localhost:5000")
+# OPENAI_APPS_CHALLENGE: domain-verification token from the OpenAI plugin portal,
+# served at /.well-known/openai-apps-challenge. Empty = route returns 404.
+OPENAI_APPS_CHALLENGE = os.getenv("OPENAI_APPS_CHALLENGE", "")
 
 # ── Shared httpx client (connection pooling, reused across requests) ──
 http_client = httpx.AsyncClient(timeout=30.0, limits=httpx.Limits(max_connections=20))

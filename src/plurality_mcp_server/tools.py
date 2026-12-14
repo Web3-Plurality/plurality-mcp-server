@@ -1,7 +1,12 @@
+import uuid
 from collections import defaultdict
 from datetime import datetime
 from typing import Optional, List, Literal
+
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
+
 from plurality_mcp_server.config import http_client, current_token, BACKEND_API_URL
 
 
@@ -9,6 +14,126 @@ class ChatMessage(BaseModel):
     """A single message in a conversation."""
     role: Literal["user", "assistant"] = Field(description="The role of the message sender")
     content: str = Field(description="The text content of the message")
+
+
+# ── Tool annotations ──
+# Every tool talks only to the Plurality backend, so openWorldHint is False
+# throughout. Read tools are readOnlyHint=True; every other tool states
+# destructiveHint/idempotentHint explicitly so clients know which calls need
+# user confirmation.
+READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+
+
+def _write(destructive: bool, idempotent: bool) -> ToolAnnotations:
+    return ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=destructive,
+        idempotentHint=idempotent,
+        openWorldHint=False,
+    )
+
+
+# Bucket names: same limit the backend enforces on profileName.
+MAX_BUCKET_NAME_LEN = 200
+
+
+def _require_uuid(value: str, name: str) -> str:
+    """Validate an ID before it is interpolated into a backend URL path.
+
+    All bucket (profile), context and version IDs in plurality-backend-api are
+    UUIDs, so anything else is rejected without calling the backend.
+    """
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, TypeError, AttributeError):
+        raise ToolError(
+            f"{name} must be a UUID (got {str(value)[:60]!r}). Get valid IDs from "
+            f"get_user_memory_buckets or list_items_in_memory_bucket."
+        )
+
+
+def _require_bucket_name(value: Optional[str], name: str) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned:
+        raise ToolError(f"{name} must not be empty.")
+    if len(cleaned) > MAX_BUCKET_NAME_LEN:
+        raise ToolError(
+            f"{name} is {len(cleaned)} characters; the maximum is {MAX_BUCKET_NAME_LEN}."
+        )
+    return cleaned
+
+
+def _json_body(resp) -> dict:
+    """Parse a JSON response body, or return {} if it isn't JSON."""
+    if not resp.headers.get("content-type", "").startswith("application/json"):
+        return {}
+    try:
+        body = resp.json()
+    except Exception:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _error_detail(resp) -> str:
+    """Short, sanitized error text from a backend response (never raw HTML)."""
+    body = _json_body(resp)
+    detail = body.get("error") or body.get("message") or ""
+    return str(detail)[:300]
+
+
+def _backend_error(resp, action: str) -> ToolError:
+    """Build a sanitized error from a non-success backend response."""
+    if resp.status_code == 401:
+        return ToolError("Authentication expired or invalid. Reconnect the AI Context Flow connector and retry.")
+    if resp.status_code == 429:
+        return ToolError("Rate limit reached. Wait a moment and retry.")
+    if resp.status_code >= 500:
+        return ToolError(
+            f"AI Context Flow had a server error while trying to {action} "
+            f"(HTTP {resp.status_code}). Retry shortly."
+        )
+    detail = _error_detail(resp)
+    return ToolError(f"Could not {action} (HTTP {resp.status_code}){': ' + detail if detail else ''}.")
+
+
+def _unexpected(action: str, e: Exception) -> ToolError:
+    """Generic failure without leaking internal exception text."""
+    return ToolError(
+        f"Unexpected error while trying to {action} ({type(e).__name__}). "
+        f"Retry; if it persists, contact support."
+    )
+
+
+def _require_token() -> str:
+    token = current_token.get()
+    if not token:
+        raise ToolError("Not authenticated. Reconnect the AI Context Flow connector and retry.")
+    return token
+
+
+def _conflict_error(detail: dict, context_id: str) -> ToolError:
+    current = detail.get("currentUpdatedAt", "unknown")
+    return ToolError(
+        f"Conflict: this item was edited after your last read. "
+        f"Current updatedAt is {current}. Call read_context({context_id!r}) again "
+        f"to get the latest state, then retry with the fresh updatedAt."
+    )
+
+
+def _outside_window_message(detail: dict, subject: str) -> str:
+    age = detail.get("ageDays", "?")
+    window = detail.get("windowDays", "?")
+    still = detail.get("stillRecoverableForDays")
+    min_plan = detail.get("minPlanRequired")
+    msg = (
+        f"Cannot restore — this {subject} is {age} days old, but the bucket owner's "
+        f"plan restore window is {window} days."
+    )
+    if still and still > 0 and min_plan:
+        msg += f" Upgrading to {min_plan} would still allow recovery for {still} more day(s)."
+    else:
+        msg += " Upgrading the plan would no longer recover it."
+    return msg
 
 
 def register_tools(mcp_app):
@@ -36,41 +161,37 @@ def register_tools(mcp_app):
             line += f"\n{indent}  {desc[:150]}"
         return line
 
-    @mcp_app.tool()
+    # ── Read tools ──────────────────────────────────────────────────
+
+    @mcp_app.tool(title="List memory buckets", annotations=READ_ONLY)
     async def get_user_memory_buckets(include_trashed: bool = False) -> str:
         """
-        List memory buckets (AI profiles) for the authenticated user with the
-        items inside each one in a single round-trip.
+        List the authenticated user's memory buckets (AI profiles) together
+        with the items inside each one.
 
-        Default mode shows ACTIVE items per bucket (title, contextId, updatedAt).
-        Trash mode (include_trashed=True) shows ONLY trashed items per bucket
-        with their deletedAt timestamps — use this when the user asks about
-        items they've deleted, then chain into restore_context.
+        Default mode shows active items per bucket (title, contextId,
+        updatedAt, short description). Trash mode (include_trashed=True)
+        shows only trashed items per bucket with their deletedAt timestamps;
+        their contextIds can be passed to restore_context.
 
-        Use this as the primary discovery tool when the user names an item by
-        title: every contextId and updatedAt token a mutation needs is already
-        in the output, so you can go straight from here to update_context_metadata
-        / delete_context / replace_context_content without a separate
-        list_items_in_memory_bucket round trip.
+        The output includes every contextId and updatedAt value that the edit
+        tools need, so an item named by title can be located here without a
+        separate list_items_in_memory_bucket call.
 
-        Also use this as the primary RETRIEVAL path for non-English queries:
-        semantic search (search_memory) is English-only, so for a query in any
-        other language, list buckets here and match the user's need against the
-        item titles and descriptions yourself (they're stored in each item's own
-        language), then read_context the ones you pick.
+        Item titles and descriptions are stored in their original language,
+        so this listing is also the reliable way to find items for
+        non-English queries (search_memory is English-optimized).
 
         Returns both owned buckets and buckets shared with the user. Each
         bucket has a `role` ('owner', 'editor', or 'viewer'); shared buckets
-        also include the owner's name/email.
+        also include the owner's name or email.
 
         Args:
             include_trashed: When True, return only trashed items under each
                 bucket (with deletedAt). When False (default), return only
                 active items.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
 
         try:
             params = {"includeTrashed": "true"} if include_trashed else None
@@ -80,7 +201,7 @@ def register_tools(mcp_app):
                 headers={"Authorization": f"Bearer {token}"},
             )
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "list memory buckets")
 
             data = resp.json() or {}
             owned = data.get("owned") or []
@@ -123,10 +244,12 @@ def register_tools(mcp_app):
             header_mode = "memory bucket(s) (TRASH view)" if include_trashed else "memory bucket(s)"
             return f"Found {total} {header_mode}:\n\n" + "\n\n".join(parts)
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error fetching memory buckets: {str(e)}"
+            raise _unexpected("list memory buckets", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="List items in a bucket", annotations=READ_ONLY)
     async def list_items_in_memory_bucket(
         profile_id: str,
         include_trashed: bool = False,
@@ -135,22 +258,21 @@ def register_tools(mcp_app):
         List stored items (documents, files, notes) inside a specific memory
         bucket.
 
-        Default mode returns ALL non-trashed items with metadata: title,
-        description, source type, file name, size, chunk count, edit
-        permission — but not the actual content.
+        Default mode returns all non-trashed items with metadata: title,
+        description, source type, file name, edit permission and updatedAt —
+        but not the actual content (use read_context for that).
 
-        Trash mode (include_trashed=True) returns ONLY trashed items in that
-        bucket with their deletedAt timestamps. Use this when the user asks
-        about something they deleted, before calling restore_context.
+        Trash mode (include_trashed=True) returns only trashed items in that
+        bucket with their deletedAt timestamps; their contextIds can be passed
+        to restore_context.
 
         Args:
             profile_id: The ID of the memory bucket (profile) to list items from.
             include_trashed: When True, return only trashed items (with
                 deletedAt). When False (default), return only active items.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        profile_id = _require_uuid(profile_id, "profile_id")
 
         try:
             params: dict = {"profileId": profile_id}
@@ -162,7 +284,7 @@ def register_tools(mcp_app):
                 headers={"Authorization": f"Bearer {token}"},
             )
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "list items in the memory bucket")
 
             data = resp.json()
             contexts = data if isinstance(data, list) else data.get("contexts", data.get("data", []))
@@ -178,9 +300,6 @@ def register_tools(mcp_app):
                 description = c.get("description", "")
                 source_type = c.get("sourceType", "")
                 original_file = c.get("originalFileName", "")
-                content_size = c.get("contentSize", 0)
-                vector_ids = c.get("vectorIds", [])
-                chunk_count = len(vector_ids) if isinstance(vector_ids, list) else 0
                 can_edit = c.get("canEdit")
                 deleted_at = c.get("deletedAt")
                 updated_at = c.get("updatedAt")
@@ -190,10 +309,6 @@ def register_tools(mcp_app):
                     details.append(source_type)
                 if original_file:
                     details.append(original_file)
-                if chunk_count:
-                    details.append(f"{chunk_count} chunks")
-                if content_size:
-                    details.append(f"{content_size} bytes")
                 if can_edit is not None:
                     details.append("editable" if can_edit else "read-only")
                 if details:
@@ -209,10 +324,12 @@ def register_tools(mcp_app):
             label = "trashed item(s)" if include_trashed else "item(s)"
             return f"Found {len(contexts)} {label} in bucket {profile_id}:\n\n" + "\n".join(result_lines)
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error listing items: {str(e)}"
+            raise _unexpected("list items in the memory bucket", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Search memory", annotations=READ_ONLY)
     async def search_memory(
         query: str,
         profile_ids: Optional[List[str]] = None,
@@ -221,38 +338,32 @@ def register_tools(mcp_app):
         """
         Search across the user's stored memory using semantic vector similarity.
 
-        Finds relevant content even when the query doesn't exactly match stored text.
-        Searches all memory buckets by default, or specify bucket IDs to narrow scope.
-        Searches across both owned and shared buckets automatically.
-        Returns results grouped by memory bucket and context, with content previews
-        and relevance scores.
-        Use this to discover which contexts contain relevant information,
-        then use read_context to get the full content.
+        Finds relevant content even when the query doesn't exactly match the
+        stored text. Searches all owned and shared buckets by default, or only
+        the buckets listed in profile_ids. Returns results grouped by bucket
+        and item, with content previews, relevance scores and contextIds that
+        can be passed to read_context for the full content.
 
-        CREDITS — each search uses a small fixed number of the user's credits
-        (more than a list or a read). Run one well-phrased search instead of
-        several near-identical ones, and if the previews already answer the
-        question, skip the follow-up read_context.
+        Credits: each search uses a small fixed number of the user's credits
+        (more than a list or a read).
 
-        LANGUAGE — IMPORTANT: The semantic index is English-optimized. It is
-        reliable ONLY for English queries. If the user's query is in any other
-        language (e.g. German, French, Spanish, Chinese, Arabic), DO NOT rely on
-        this tool — its scores will be misleading. Instead, browse directly:
-        call get_user_memory_buckets to get every bucket's item titles and
-        descriptions (descriptions are stored in each item's own language),
-        pick the relevant contextId(s) yourself by reading that metadata, then
-        call read_context to fetch the full content. You are multilingual; the
-        embedding model is not, so do the matching yourself in that case.
+        Language: the semantic index is English-optimized; results for
+        non-English queries are unreliable. For non-English queries, item
+        titles and descriptions (stored in their original language) are
+        available via get_user_memory_buckets.
 
         Args:
             query: The search query to find relevant memories.
             profile_ids: Optional list of memory bucket IDs to search within.
                          If not provided, searches across all buckets.
-            k: Number of results to return (default: 5).
+            k: Number of results to return (default 5, max 20).
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        if not query or not query.strip():
+            raise ToolError("query must not be empty.")
+        if profile_ids:
+            profile_ids = [_require_uuid(p, "profile_ids entry") for p in profile_ids]
+        k = max(1, min(20, k))
 
         try:
             body: dict = {"query": query, "k": k}
@@ -269,7 +380,7 @@ def register_tools(mcp_app):
                 timeout=120.0,
             )
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "search memory")
 
             data = resp.json()
             results = data.get("results", [])
@@ -309,37 +420,39 @@ def register_tools(mcp_app):
 
             return "\n".join(output_lines)
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error searching memory ({type(e).__name__}): {str(e)}"
+            raise _unexpected("search memory", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Read a memory item", annotations=READ_ONLY)
     async def read_context(
         context_id: str,
         start_chunk: int = 0,
-        limit: int = 0,
+        limit: int = 20,
     ) -> str:
         """
-        Read the full content of a specific stored memory item (document, file, or note).
+        Read the content of a specific stored memory item (document, file, or note).
 
-        Returns the actual text content with pagination support for large documents.
-        Use start_chunk and limit to read specific portions — defaults to returning
-        all content.
-        Use this after finding an item via list_items_in_memory_bucket or search_memory.
+        Returns the item's text with its title, description and updatedAt.
+        Defaults to the first 20 chunks; use start_chunk/limit to page through
+        larger documents. When more content is available, the response ends
+        with the start_chunk value for the next page.
 
-        CREDITS — each call uses a small fixed number of the user's credits.
-        Read an item when its content is needed for the task, not to confirm
-        a save you just made, and do not re-read an item whose content is
-        already in this conversation unless you are about to edit or delete
-        it (those tools need a fresh updatedAt).
+        The returned updatedAt is the value the edit tools expect as
+        expected_updated_at.
+
+        Credits: each call uses a small fixed number of the user's credits.
 
         Args:
             context_id: The ID of the context/item to read.
             start_chunk: Chunk index to start reading from (default: 0).
-            limit: Maximum number of chunks to return (default: 0 = all chunks).
+            limit: Maximum number of chunks to return (default 20, max 100).
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        context_id = _require_uuid(context_id, "context_id")
+        start_chunk = max(0, start_chunk)
+        limit = max(1, min(100, limit))
 
         try:
             resp = await http_client.get(
@@ -350,13 +463,19 @@ def register_tools(mcp_app):
                 },
                 headers={"Authorization": f"Bearer {token}"},
             )
+            if resp.status_code == 404:
+                raise ToolError(f"Context {context_id} not found, or you do not have access to it.")
+            if resp.status_code == 409:
+                detail = _json_body(resp)
+                msg = detail.get("message") or "This memory is still being processed."
+                raise ToolError(f"{str(msg)[:300]} Retry in a moment.")
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "read the memory item")
 
             data = resp.json()
-            title = data.get("title", "Untitled")
-            total_chunks = data.get("totalChunks", 0)
-            content = data.get("content", "")
+            title = data.get("title") or "Untitled"
+            total_chunks = data.get("totalChunks") or 0
+            content = data.get("content") or ""
             next_chunk = data.get("nextChunk")
             description = data.get("description", "")
             source_type = data.get("sourceType", "")
@@ -372,9 +491,10 @@ def register_tools(mcp_app):
                 header_parts.append(f"[{source_type}]")
             header = " ".join(header_parts)
 
-            meta_lines = [
-                f"Chunks: {start_chunk}-{(next_chunk - 1) if next_chunk else total_chunks - 1} of {total_chunks}",
-            ]
+            meta_lines = []
+            if total_chunks:
+                last = (next_chunk - 1) if next_chunk else total_chunks - 1
+                meta_lines.append(f"Chunks: {start_chunk}-{last} of {total_chunks}")
             if description:
                 meta_lines.append(f"Description: {description}")
             # Surface updatedAt so mutation tools can pass it back as expected_updated_at.
@@ -383,7 +503,7 @@ def register_tools(mcp_app):
             if deleted_at:
                 meta_lines.append(
                     f"⚠️ This item is in the trash (deletedAt: {deleted_at}). "
-                    f"It must be restored via the UI before it can be edited."
+                    f"Restore it with restore_context before editing."
                 )
             meta = "\n".join(meta_lines)
 
@@ -394,10 +514,14 @@ def register_tools(mcp_app):
 
             return result
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error reading context: {str(e)}"
+            raise _unexpected("read the memory item", e)
 
-    @mcp_app.tool()
+    # ── Create tools ────────────────────────────────────────────────
+
+    @mcp_app.tool(title="Save text to memory", annotations=_write(destructive=False, idempotent=False))
     async def save_memory(
         profile_id: str,
         content: str,
@@ -406,27 +530,21 @@ def register_tools(mcp_app):
         description: Optional[str] = None,
     ) -> str:
         """
-        Save text content to a specific memory bucket.
+        Save text content as a new item in a memory bucket.
 
-        IMPORTANT — Before calling this tool:
-        1. Call get_user_memory_buckets to list available buckets
-        2. Ask the user which bucket to save to, or offer to create a new one
-        3. If the user wants a new bucket, call create_memory_bucket first
+        Saves to the bucket given by profile_id. Bucket IDs come from
+        get_user_memory_buckets; create_memory_bucket creates a new one.
+        Returns the new item's title and contextId.
 
-        CREDITS — most of what a save costs the user is generating the title
-        and description. Keep saves cheap for the user:
-        - Pass BOTH `title` and `description` yourself. You already know what
-          the content is, and a save with both costs the minimum of 3 credits
-          at any size.
-        - To correct or extend something already saved, update that item with
-          replace_context_content instead of saving a second copy. An edit
-          that changes less than half of the text costs the minimum of 3
-          credits.
-        - Put related notes from one task into one item instead of saving many
-          small items.
-        - The response below confirms the save and returns the contextId. Do
-          not call read_context or search_memory afterwards just to verify it;
-          those calls use credits too.
+        Credits: most of the cost of a save is generating the title and
+        description. A save that includes both `title` and `description`
+        costs the minimum of 3 credits at any size. Correcting or extending
+        an existing item with replace_context_content avoids a duplicate item
+        and, when less than half of the text changes, also costs the minimum
+        of 3 credits.
+
+        Content over 25 KB is stored as a text file and embedded in the
+        background; it becomes searchable shortly after the call returns.
 
         Args:
             profile_id: The ID of the memory bucket to save to (required).
@@ -440,9 +558,10 @@ def register_tools(mcp_app):
                          with "• ", in the same language as the content. Max 1000
                          characters. If not provided, one is generated automatically.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        profile_id = _require_uuid(profile_id, "profile_id")
+        if not content or not content.strip():
+            raise ToolError("content must not be empty.")
 
         # Route by content size — same threshold as the first-party UI and as
         # replace_context_content. ≤ 25 KB goes inline via /add-raw-context;
@@ -471,13 +590,13 @@ def register_tools(mcp_app):
                 timeout=120.0,
             )
             if upload_resp.status_code == 400:
-                err = upload_resp.json().get("error", upload_resp.text) if upload_resp.headers.get("content-type", "").startswith("application/json") else upload_resp.text
-                return (
-                    f"Error: Content is too large even as a file ({err}). "
+                err = _error_detail(upload_resp) or "rejected by the server"
+                raise ToolError(
+                    f"Content is too large even as a file ({err}). "
                     f"Split the content into smaller pieces and retry."
                 )
             if upload_resp.status_code != 200:
-                return f"Error: Backend API returned status {upload_resp.status_code}: {upload_resp.text}"
+                raise _backend_error(upload_resp, "save the memory as a file")
             data = upload_resp.json()
             ctx_id = data.get("contextId", "unknown")
             final_title = data.get("title", filename)
@@ -528,7 +647,7 @@ def register_tools(mcp_app):
                 # is ever tuned below our 25 KB pre-check, still fall back.
                 return await upload_as_file("content exceeded the raw-text size limit")
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "save the memory")
 
             data = resp.json()
             title = data.get("title", "Untitled")
@@ -545,10 +664,12 @@ def register_tools(mcp_app):
 
             return result
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error saving memory: {str(e)}"
+            raise _unexpected("save the memory", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Save conversation to memory", annotations=_write(destructive=False, idempotent=False))
     async def save_conversation(
         profile_id: str,
         chat_history: List[ChatMessage],
@@ -557,19 +678,20 @@ def register_tools(mcp_app):
         description: Optional[str] = None,
     ) -> str:
         """
-        Save a conversation (chat history) to a specific memory bucket.
+        Save a conversation (chat history) as a new item in a memory bucket.
 
-        IMPORTANT — Before calling this tool:
-        1. Call get_user_memory_buckets to list available buckets
-        2. Ask the user which bucket to save to, or offer to create a new one
-        3. If the user wants a new bucket, call create_memory_bucket first
+        Use only when the user asks to save the conversation. Saves exactly
+        the messages passed in chat_history.
 
-        CREDITS — most of what a save costs the user is generating the title
-        and description. Pass BOTH `title` and `description` yourself (you
-        already know what the conversation was about) and the save costs the
-        minimum of 3 credits. Use this tool when the user asks to keep the
-        conversation itself; when they only want the outcome kept (a
-        decision, a summary, a piece of text), use save_memory.
+        Saves to the bucket given by profile_id. Bucket IDs come from
+        get_user_memory_buckets; create_memory_bucket creates a new one.
+        Returns the new item's title, contextId and message count.
+
+        Credits: most of the cost of a save is generating the title and
+        description. A save that includes both `title` and `description`
+        costs the minimum of 3 credits. To keep only an outcome (a decision,
+        a summary, a piece of text) rather than the conversation itself, use
+        save_memory.
 
         Args:
             profile_id: The ID of the memory bucket to save to (required).
@@ -584,9 +706,10 @@ def register_tools(mcp_app):
                          conversation. Max 1000 characters. If not provided, one
                          is generated automatically.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        profile_id = _require_uuid(profile_id, "profile_id")
+        if not chat_history:
+            raise ToolError("chat_history must contain at least one message.")
 
         try:
             body = {
@@ -611,7 +734,7 @@ def register_tools(mcp_app):
                 timeout=120.0,
             )
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "save the conversation")
 
             data = resp.json()
             title = data.get("title", "Untitled")
@@ -630,25 +753,26 @@ def register_tools(mcp_app):
 
             return result
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error saving conversation: {str(e)}"
+            raise _unexpected("save the conversation", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Create memory bucket", annotations=_write(destructive=False, idempotent=False))
     async def create_memory_bucket(
         bucket_name: str,
     ) -> str:
         """
-        Create a new memory bucket (AI profile) for organizing saved content.
-
-        Only use this when the user explicitly wants a new bucket.
-        Always ask the user for confirmation before creating.
+        Create a new, empty memory bucket (AI profile) for organizing saved
+        content. Returns the new bucket's ID, which save_memory and
+        save_conversation accept as profile_id.
 
         Args:
-            bucket_name: A descriptive name for the new bucket.
+            bucket_name: A descriptive name for the new bucket (1-200
+                characters, non-empty after trim).
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        bucket_name = _require_bucket_name(bucket_name, "bucket_name")
 
         try:
             resp = await http_client.post(
@@ -660,18 +784,22 @@ def register_tools(mcp_app):
                 },
             )
             if resp.status_code not in (200, 201):
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "create the memory bucket")
 
             data = resp.json()
             pid = data.get("id", "unknown")
             name = data.get("profileName", bucket_name)
 
-            return f"Memory bucket created successfully!\n\n- **Name:** {name}\n- **Bucket ID:** {pid}\n\nYou can now use this ID with save_memory or save_conversation."
+            return f"Memory bucket created successfully!\n\n- **Name:** {name}\n- **Bucket ID:** {pid}\n\nThis ID can be used with save_memory or save_conversation."
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error creating memory bucket: {str(e)}"
+            raise _unexpected("create the memory bucket", e)
 
-    @mcp_app.tool()
+    # ── Edit / delete tools ─────────────────────────────────────────
+
+    @mcp_app.tool(title="Edit item title/description", annotations=_write(destructive=True, idempotent=True))
     async def update_context_metadata(
         context_id: str,
         expected_updated_at: str,
@@ -679,31 +807,30 @@ def register_tools(mcp_app):
         description: Optional[str] = None,
     ) -> str:
         """
-        Update only the title and/or description of a context item.
-        Does NOT modify content. Instant, costs 1 credit. To change content, use
-        replace_context_content.
+        Update only the title and/or description of a memory item.
+        Does not modify content. Instant, costs 1 credit. To change content,
+        use replace_context_content.
 
-        BEFORE calling this tool, call read_context(context_id) to fetch the
-        current state and updatedAt. Do not rely on data from earlier in this
-        conversation — items may have been edited or deleted since. Pass the
-        fresh updatedAt value as expected_updated_at. If the item is in the
-        trash (deletedAt is set in the read_context output), it must be
-        restored via the UI before it can be edited.
+        expected_updated_at must be the updatedAt value returned by the latest
+        read_context call for this item. If it's stale (the item was edited
+        since), the call fails with a conflict. Items in the trash (deletedAt
+        set in the read_context output) must be restored (restore_context)
+        before they can be edited.
 
         Args:
             context_id: The UUID of the context item to update.
             expected_updated_at: The updatedAt timestamp from the most recent
-                read_context call for this item. Used to detect concurrent edits;
-                if stale, the call returns a 409 error and you must re-read.
+                read_context call for this item. Used to detect concurrent edits.
             title: New title (optional). Must be a non-empty string if provided.
             description: New description (optional). Empty string clears it.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        context_id = _require_uuid(context_id, "context_id")
 
         if title is None and description is None:
-            return "Error: Provide at least one of title or description to update."
+            raise ToolError("Provide at least one of title or description to update.")
+        if title is not None and not title.strip():
+            raise ToolError("title must not be empty when provided.")
 
         body: dict = {"expectedUpdatedAt": expected_updated_at}
         if title is not None:
@@ -722,19 +849,13 @@ def register_tools(mcp_app):
             )
 
             if resp.status_code == 409:
-                detail = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                current = detail.get("currentUpdatedAt", "unknown")
-                return (
-                    f"Conflict: this item was edited by someone else after your last read.\n"
-                    f"Current updatedAt is {current}. Call read_context({context_id!r}) again "
-                    f"to see the latest state, then retry with the fresh updatedAt."
-                )
+                raise _conflict_error(_json_body(resp), context_id)
             if resp.status_code == 403:
-                return "Error: You do not have permission to edit this context item."
+                raise ToolError("You do not have permission to edit this context item.")
             if resp.status_code == 404:
-                return f"Error: Context {context_id} not found."
+                raise ToolError(f"Context {context_id} not found.")
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "update the item's title/description")
 
             data = resp.json()
             if data.get("noop"):
@@ -753,37 +874,33 @@ def register_tools(mcp_app):
             lines.append(f"- updatedAt: {new_updated}")
             return "\n".join(lines)
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error updating context metadata ({type(e).__name__}): {str(e)}"
+            raise _unexpected("update the item's title/description", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Move item to trash", annotations=_write(destructive=True, idempotent=True))
     async def delete_context(
         context_id: str,
         expected_updated_at: str,
     ) -> str:
         """
-        Soft-delete a context item (move it to trash). Recoverable from the
-        trash for 30 days via the UI. After 30 days the item is permanently
-        removed along with its vector embeddings.
+        Moves the item to trash. It disappears from search and list results
+        immediately and can be restored with restore_context within the bucket
+        owner's plan restore window. Items past the window are permanently
+        removed along with their embeddings.
 
-        Soft-delete means the item disappears from search and list results
-        immediately, but the user (or you on their behalf, via restore_context)
-        can restore it from trash within the plan-tier window.
-
-        BEFORE calling this tool, call read_context(context_id) to fetch the
-        current state and updatedAt. Do not rely on data from earlier in this
-        conversation — items may have been edited since. Pass the fresh
-        updatedAt as expected_updated_at.
+        expected_updated_at must be the updatedAt value returned by the latest
+        read_context call for this item. If it's stale, the call fails with a
+        conflict.
 
         Args:
             context_id: The UUID of the context item to delete.
             expected_updated_at: The updatedAt timestamp from the most recent
-                read_context call for this item. If stale, the call returns
-                a 409 error and you must re-read.
+                read_context call for this item.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        context_id = _require_uuid(context_id, "context_id")
 
         try:
             resp = await http_client.request(
@@ -797,52 +914,42 @@ def register_tools(mcp_app):
             )
 
             if resp.status_code == 409:
-                detail = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                current = detail.get("currentUpdatedAt", "unknown")
-                return (
-                    f"Conflict: this item was edited by someone else after your last read.\n"
-                    f"Current updatedAt is {current}. Call read_context({context_id!r}) again to "
-                    f"see the latest state, then retry with the fresh updatedAt."
-                )
+                raise _conflict_error(_json_body(resp), context_id)
             if resp.status_code == 403:
-                return "Error: You do not have permission to delete this context item."
+                raise ToolError("You do not have permission to delete this context item.")
             if resp.status_code == 404:
-                return f"Error: Context {context_id} not found (or already deleted)."
+                raise ToolError(f"Context {context_id} not found (or already deleted).")
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "move the item to trash")
 
             return (
-                f"Context {context_id} moved to trash. The user can restore it "
-                f"from the UI — or you can restore it via restore_context — "
-                f"within the plan's restore window."
+                f"Context {context_id} moved to trash. It can be restored with "
+                f"restore_context within the bucket owner's plan restore window."
             )
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error deleting context ({type(e).__name__}): {str(e)}"
+            raise _unexpected("move the item to trash", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Restore item from trash", annotations=_write(destructive=False, idempotent=True))
     async def restore_context(context_id: str) -> str:
         """
         Restore a previously deleted (trashed) item back to its bucket.
 
-        Works only on items currently in the trash. For active items use the
-        metadata or content tools instead.
+        Works only on items currently in the trash. Trashed items and their
+        contextIds are listed by get_user_memory_buckets or
+        list_items_in_memory_bucket with include_trashed=True.
 
-        Restore eligibility is gated by the bucket owner's plan tier (free
-        plans have a 0-day window — only the owner can restore by upgrading;
-        plus = 30 days; pro = 90 days). The tool returns a clear "outside
-        restore window" message with the required plan if the item is too old.
-
-        Discover trashed items first by calling get_user_memory_buckets
-        (include_trashed=True) or list_items_in_memory_bucket
-        (include_trashed=True) to grab the contextId.
+        Restore eligibility depends on the bucket owner's plan; if the item is
+        outside the window the tool returns an error naming the plan that
+        would still allow recovery.
 
         Args:
             context_id: The UUID of the trashed context item to restore.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        context_id = _require_uuid(context_id, "context_id")
 
         try:
             resp = await http_client.post(
@@ -854,84 +961,67 @@ def register_tools(mcp_app):
             )
 
             if resp.status_code == 403:
-                detail = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                err = (detail.get("error") or "")
-                if err == "OUTSIDE_RESTORE_WINDOW":
-                    age = detail.get("ageDays", "?")
-                    window = detail.get("windowDays", "?")
-                    still = detail.get("stillRecoverableForDays")
-                    min_plan = detail.get("minPlanRequired")
-                    msg = (
-                        f"Cannot restore — this item is {age} days old, but the current plan's "
-                        f"restore window is {window} days."
-                    )
-                    if still and still > 0 and min_plan:
-                        msg += f" Upgrading to {min_plan} would still allow recovery for {still} more day(s)."
-                    else:
-                        msg += " Upgrading the plan would no longer recover it."
-                    return msg
-                return "Error: You do not have permission to restore this context item."
+                detail = _json_body(resp)
+                if detail.get("error") == "OUTSIDE_RESTORE_WINDOW":
+                    raise ToolError(_outside_window_message(detail, "item"))
+                raise ToolError("You do not have permission to restore this context item.")
             if resp.status_code == 404:
-                return f"Error: Context {context_id} not found."
+                raise ToolError(f"Context {context_id} not found.")
             if resp.status_code == 400:
-                detail = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                err = (detail.get("error") or "")
+                err = _error_detail(resp)
                 if "not in the trash" in err.lower():
                     return f"Context {context_id} is not in the trash — nothing to restore."
-                return f"Error: {err or 'invalid request'}"
+                raise ToolError(err or "Invalid restore request.")
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "restore the item from trash")
 
             data = resp.json()
             title = (data.get("context") or {}).get("title") or "(untitled)"
             return f"Restored \"{title}\" (context {context_id}) from trash."
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error restoring context ({type(e).__name__}): {str(e)}"
+            raise _unexpected("restore the item from trash", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Replace item content", annotations=_write(destructive=True, idempotent=False))
     async def replace_context_content(
         context_id: str,
         content: str,
         expected_updated_at: str,
     ) -> str:
         """
-        REPLACE the entire content of a context item with new text.
+        Replace the entire content of a memory item with new text.
         This re-embeds all chunks and overwrites the existing content.
 
         Prior content is automatically saved to version history and is
-        recoverable from the UI for 30 days.
+        recoverable within the bucket owner's plan restore window (see
+        get_context_versions).
 
-        To ADD to existing content (rather than replace), first call
-        read_context to get the current content, then call this with
-        the combined text (old + new).
+        To add to existing content rather than replace it, pass the combined
+        text (current content from read_context plus the new text).
 
-        CREDITS — an edit that changes less than half of the text keeps the
+        Credits: an edit that changes less than half of the text keeps the
         existing description and costs the minimum of 3 credits. When more
         than half of the text changes, a new description is generated, which
-        costs more. Prefer this tool over save_memory when the user corrects
-        or extends an item that already exists: it avoids a duplicate item
-        and is usually the cheaper call. On embedding failure, no credits are charged and the
+        costs more. On embedding failure, no credits are charged and the
         original content remains intact.
 
-        BEFORE calling this tool, call read_context(context_id) to fetch
-        the current state and updatedAt. Do not rely on data from earlier
-        in this conversation — items may have been edited or deleted
-        since. Pass the fresh updatedAt value as expected_updated_at.
+        expected_updated_at must be the updatedAt value returned by the latest
+        read_context call for this item. If it's stale, the call fails with a
+        conflict.
 
         Args:
             context_id: The UUID of the context item to update.
             content: The full new content (replaces existing entirely).
             expected_updated_at: The updatedAt timestamp from the most recent
-                read_context call for this item. If stale, the call returns
-                a 409 error and you must re-read.
+                read_context call for this item.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        context_id = _require_uuid(context_id, "context_id")
 
         if not content or not content.strip():
-            return "Error: content cannot be empty"
+            raise ToolError("content must not be empty.")
 
         # Route by content size: small edits land on the synchronous /replace-raw-context
         # (returns when embedding completes). Larger payloads upload via the async
@@ -977,34 +1067,29 @@ def register_tools(mcp_app):
                 resp = await file_replace()
 
             if resp.status_code == 409:
-                detail = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                err = detail.get("error", "")
+                detail = _json_body(resp)
+                err = str(detail.get("error") or "")
                 if err.startswith("Context is in the trash"):
-                    return (
+                    raise ToolError(
                         f"Cannot replace: context {context_id} is in the trash. "
-                        f"Ask the user to restore it from the UI before editing."
+                        f"Restore it with restore_context before editing."
                     )
                 if err.startswith("Embedding in progress"):
-                    return (
+                    raise ToolError(
                         "A previous save for this item is still being embedded. "
                         "Wait a few seconds and retry."
                     )
-                current = detail.get("currentUpdatedAt", "unknown")
-                return (
-                    f"Conflict: this item was edited by someone else after your last read.\n"
-                    f"Current updatedAt is {current}. Call read_context({context_id!r}) again to "
-                    f"see the latest state, then retry with the fresh updatedAt."
-                )
+                raise _conflict_error(detail, context_id)
             if resp.status_code == 403:
-                return "Error: You do not have permission to edit this context item."
+                raise ToolError("You do not have permission to edit this context item.")
             if resp.status_code == 404:
-                return f"Error: Context {context_id} not found."
+                raise ToolError(f"Context {context_id} not found.")
             if resp.status_code == 413:
-                return "Error: Content exceeds the maximum size limit. Try splitting it into multiple items."
+                raise ToolError("Content exceeds the maximum size limit. Split it into multiple items.")
             if resp.status_code == 502:
-                return "Error: Embedding service failed. The original content was restored (auto-rollback)."
+                raise ToolError("Embedding service failed. The original content was restored (auto-rollback). Retry shortly.")
             if resp.status_code not in (200, 202):
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "replace the item's content")
 
             data = resp.json()
 
@@ -1035,37 +1120,39 @@ def register_tools(mcp_app):
             lines.append(f"- contentSize: {new_size} bytes")
             lines.append(f"- updatedAt: {new_updated}")
             if prior_version_id:
-                lines.append(f"- prior version archived as {prior_version_id} (recoverable from UI within your plan's restore window)")
+                lines.append(
+                    f"- prior version archived as {prior_version_id} (restorable with "
+                    f"restore_context_to_version within the bucket owner's plan restore window)"
+                )
             if new_version_id:
                 lines.append(f"- newVersionId: {new_version_id}")
             return "\n".join(lines)
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error replacing context content ({type(e).__name__}): {str(e)}"
+            raise _unexpected("replace the item's content", e)
 
-    # ── PHASE 2: VERSION & DISCOVERY READS ──────────────────────────
+    # ── Version history & sharing (read-only) ───────────────────────
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="List item versions", annotations=READ_ONLY)
     async def get_context_versions(context_id: str) -> str:
         """
         List the version history of a saved item.
 
         Returns each version's id, ordinal versionNum, edit timestamp, who
-        edited it, title/description at that point, and whether it can be
-        restored right now under the bucket owner's plan (with the upgrade
-        plan needed when it's outside the current window).
+        edited it, title at that point, and whether it can be restored right
+        now under the bucket owner's plan (with the upgrade plan needed when
+        it's outside the current window).
 
-        Use this when the user asks "what did this look like before", "who
-        changed this", or wants to roll back. Pair with read_context_version
-        to fetch the content of one snapshot, and restore_context_to_version
-        to promote a historical version back to current.
+        read_context_version fetches the content of one version, and
+        restore_context_to_version makes a historical version current again.
 
         Args:
             context_id: The UUID of the saved item whose history to fetch.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        context_id = _require_uuid(context_id, "context_id")
 
         try:
             resp = await http_client.get(
@@ -1073,9 +1160,9 @@ def register_tools(mcp_app):
                 headers={"Authorization": f"Bearer {token}"},
             )
             if resp.status_code == 404:
-                return f"Error: Context {context_id} not found."
+                raise ToolError(f"Context {context_id} not found.")
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "list the item's versions")
 
             data = resp.json() or {}
             versions = data.get("versions") or []
@@ -1117,25 +1204,27 @@ def register_tools(mcp_app):
                 lines.append(line)
             return "\n".join(lines)
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error fetching versions ({type(e).__name__}): {str(e)}"
+            raise _unexpected("list the item's versions", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Read an item version", annotations=READ_ONLY)
     async def read_context_version(context_id: str, version_id: str) -> str:
         """
         Read the full content of a specific historical version of a saved item.
 
-        The version_id comes from get_context_versions. Tombstones and
-        content-fetch-failed backfill rows return empty content. The current
-        version is also fetchable.
+        The version_id comes from get_context_versions. The current version is
+        also readable. Cleanup tombstones and versions whose content could not
+        be recovered return empty content.
 
         Args:
             context_id: The UUID of the saved item.
             version_id: The UUID of the specific version snapshot.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        context_id = _require_uuid(context_id, "context_id")
+        version_id = _require_uuid(version_id, "version_id")
 
         try:
             resp = await http_client.get(
@@ -1143,9 +1232,9 @@ def register_tools(mcp_app):
                 headers={"Authorization": f"Bearer {token}"},
             )
             if resp.status_code == 404:
-                return f"Error: Version {version_id} not found for context {context_id}."
+                raise ToolError(f"Version {version_id} not found for context {context_id}.")
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "read the item version")
 
             d = resp.json() or {}
             title = d.get("title") or "(untitled)"
@@ -1158,29 +1247,27 @@ def register_tools(mcp_app):
                 header += f"\n_{desc}_"
             header += f"\neditedAt: {edited_at}"
             if not content:
-                return f"{header}\n\n(version has no content — likely a tombstone or backfill failure)"
+                return f"{header}\n\n(this version has no stored content)"
             return f"{header}\n\n{content}"
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error reading version ({type(e).__name__}): {str(e)}"
+            raise _unexpected("read the item version", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Show bucket activity", annotations=READ_ONLY)
     async def get_bucket_activity(bucket_id: str, limit: int = 20) -> str:
         """
         Show recent activity in a memory bucket: items created, edited,
-        renamed, moved, deleted, restored — and who did each, with timestamps.
-
-        Use this when the user asks "what's been happening here lately", "did
-        anyone touch this bucket", or wants an audit summary. Requires
-        viewer+ access on the bucket.
+        renamed, moved, deleted and restored, with who did each and when.
+        Requires viewer, editor or owner access on the bucket.
 
         Args:
             bucket_id: The UUID of the bucket whose activity to fetch.
             limit: Maximum events to return (default 20, capped at 50).
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        bucket_id = _require_uuid(bucket_id, "bucket_id")
 
         try:
             effective_limit = max(1, min(50, int(limit) if limit else 20))
@@ -1190,9 +1277,9 @@ def register_tools(mcp_app):
                 headers={"Authorization": f"Bearer {token}"},
             )
             if resp.status_code == 404:
-                return f"Error: Bucket {bucket_id} not found or you do not have access."
+                raise ToolError(f"Bucket {bucket_id} not found or you do not have access.")
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "fetch bucket activity")
 
             d = resp.json() or {}
             events = d.get("activities") or []
@@ -1216,26 +1303,26 @@ def register_tools(mcp_app):
                 lines.append(f"- {when}: {who} {action}{suffix}")
             return "\n".join(lines)
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error fetching activity ({type(e).__name__}): {str(e)}"
+            raise _unexpected("fetch bucket activity", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Show who can access a bucket", annotations=READ_ONLY)
     async def get_bucket_access(bucket_id: str) -> str:
         """
         List the users who have access to a memory bucket and their role
-        (editor or viewer). Owner-only — the call returns a "not the owner"
-        404 if the caller doesn't own the bucket.
+        (editor or viewer). Owner-only: the call fails with "not found" if the
+        caller doesn't own the bucket.
 
-        Use this when the user asks "who can see this bucket" or "who is it
-        shared with". Access grants/revokes themselves aren't exposed as
-        tools — direct the user to the studio UI for those.
+        Granting and revoking access is not available through this server;
+        it is done in Memory Studio.
 
         Args:
             bucket_id: The UUID of the bucket whose access list to fetch.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        bucket_id = _require_uuid(bucket_id, "bucket_id")
 
         try:
             resp = await http_client.get(
@@ -1243,9 +1330,9 @@ def register_tools(mcp_app):
                 headers={"Authorization": f"Bearer {token}"},
             )
             if resp.status_code == 404:
-                return f"Error: Bucket {bucket_id} not found, or you are not its owner."
+                raise ToolError(f"Bucket {bucket_id} not found, or you are not its owner.")
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "fetch the bucket's access list")
 
             d = resp.json() or {}
             shares = d.get("shares") or []
@@ -1255,18 +1342,20 @@ def register_tools(mcp_app):
             lines = [f"Access list for bucket {bucket_id} ({len(shares)} collaborator(s)):"]
             for s in shares:
                 user = (s.get("user") or {})
-                who = user.get("name") or user.get("email") or user.get("wallet") or "unknown"
+                who = user.get("name") or user.get("email") or "unknown user"
                 role = s.get("role", "?")
                 created = s.get("createdAt", "?")
                 lines.append(f"- {who} ({role}) — added {created}")
             return "\n".join(lines)
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error fetching access list ({type(e).__name__}): {str(e)}"
+            raise _unexpected("fetch the bucket's access list", e)
 
-    # ── PHASE 3: MUTATIONS (CONFIRM BEFORE CALLING) ─────────────────
+    # ── Copy, move, roll back, rename, duplicate ────────────────────
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Copy item to another bucket", annotations=_write(destructive=False, idempotent=False))
     async def copy_context(
         context_id: str,
         target_bucket_id: str,
@@ -1274,26 +1363,23 @@ def register_tools(mcp_app):
     ) -> str:
         """
         Copy a saved item into a different bucket. The original stays in
-        place; a fresh contextId is created in the target. Re-embedding
-        happens in the background via the worker queue.
+        place; a new contextId is created in the target. Re-embedding happens
+        in the background, and the copy becomes searchable once it finishes.
 
-        Always confirm with the user before calling. Briefly state the copy
-        ("I'll copy X into bucket Y"), and only proceed after explicit yes.
-
-        BEFORE calling, call read_context(context_id) to fetch the current
-        updatedAt — pass it as expected_updated_at. The check prevents
-        copying a stale snapshot.
+        expected_updated_at must be the updatedAt value returned by the latest
+        read_context call for this item; if it's stale, the call fails with a
+        conflict instead of copying an outdated snapshot.
 
         Args:
             context_id: The UUID of the item to copy.
-            target_bucket_id: The UUID of the destination bucket. You need
+            target_bucket_id: The UUID of the destination bucket. Requires
                 editor or owner access on it.
-            expected_updated_at: The updatedAt timestamp from your most
-                recent read_context call for this item.
+            expected_updated_at: The updatedAt timestamp from the most recent
+                read_context call for this item.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        context_id = _require_uuid(context_id, "context_id")
+        target_bucket_id = _require_uuid(target_bucket_id, "target_bucket_id")
 
         try:
             resp = await http_client.post(
@@ -1309,25 +1395,21 @@ def register_tools(mcp_app):
             )
 
             if resp.status_code == 403:
-                return "Error: You do not have permission to copy into the target bucket."
+                raise ToolError("You do not have permission to copy into the target bucket.")
             if resp.status_code == 404:
-                return f"Error: Context {context_id} not found."
+                raise ToolError(f"Context {context_id} not found.")
             if resp.status_code == 409:
-                detail = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                err = (detail.get("error") or "")
+                detail = _json_body(resp)
+                err = str(detail.get("error") or "")[:300]
                 if "trash" in err.lower():
-                    return f"Context {context_id} is in the trash. Restore it before copying."
+                    raise ToolError(f"Context {context_id} is in the trash. Restore it with restore_context before copying.")
                 if "embedding" in err.lower() or "error state" in err.lower():
-                    return f"Source memory cannot be copied right now: {err}"
-                current = detail.get("currentUpdatedAt", "unknown")
-                return (
-                    f"Conflict: this item was edited since your last read.\n"
-                    f"Current updatedAt is {current}. Call read_context({context_id!r}) again, then retry."
-                )
+                    raise ToolError(f"Source memory cannot be copied right now: {err}")
+                raise _conflict_error(detail, context_id)
             if resp.status_code == 507:
-                return "Error: Target bucket's owner has no storage left. Ask them to free space or upgrade."
+                raise ToolError("The target bucket's owner has no storage left. Free space or upgrade the plan, then retry.")
             if resp.status_code not in (200, 202):
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "copy the item")
 
             d = resp.json() or {}
             # The backend returns the queued copy as {"context": {...}}.
@@ -1337,29 +1419,27 @@ def register_tools(mcp_app):
                 f"It will become searchable once the embedding worker finishes."
             )
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error copying context ({type(e).__name__}): {str(e)}"
+            raise _unexpected("copy the item", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Move item to another bucket", annotations=_write(destructive=True, idempotent=True))
     async def move_context(context_id: str, target_bucket_id: str) -> str:
         """
-        Relocate a saved item from its current bucket to a different one.
-        The contextId stays the same; only the parent bucket changes.
-        Vectors are NOT re-embedded — the move is a single atomic DB update.
-
-        Always confirm with the user before calling. Briefly state the move
-        ("I'll move X to bucket Y"), and only proceed after explicit yes.
-
-        Reversible — you can move it back the same way.
+        Move a saved item from its current bucket to a different one.
+        The contextId stays the same; only the parent bucket changes, and no
+        re-embedding is needed. The item can be moved back the same way.
 
         Args:
             context_id: The UUID of the item to move.
-            target_bucket_id: The UUID of the destination bucket. You need
-                editor or owner access on it.
+            target_bucket_id: The UUID of the destination bucket. Requires
+                editor access on the source and editor or owner access on the
+                target.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        context_id = _require_uuid(context_id, "context_id")
+        target_bucket_id = _require_uuid(target_bucket_id, "target_bucket_id")
 
         try:
             resp = await http_client.patch(
@@ -1372,31 +1452,32 @@ def register_tools(mcp_app):
             )
 
             if resp.status_code == 403:
-                return "Error: You do not have permission to move this item (need editor on source, editor/owner on target)."
+                raise ToolError("You do not have permission to move this item (need editor on source, editor/owner on target).")
             if resp.status_code == 404:
-                return f"Error: Context {context_id} not found."
+                raise ToolError(f"Context {context_id} not found.")
             if resp.status_code == 409:
-                detail = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                err = (detail.get("error") or "")
+                err = _error_detail(resp)
                 if err == "SOURCE_BUSY_COPYING":
-                    return "This memory is currently being copied. Try again in a moment."
+                    raise ToolError("This memory is currently being copied. Retry in a moment.")
                 if "trash" in err.lower():
-                    return f"Context {context_id} is in the trash. Restore it before moving."
+                    raise ToolError(f"Context {context_id} is in the trash. Restore it with restore_context before moving.")
                 if "embedding" in err.lower():
-                    return "Source memory is still embedding; cannot move right now."
-                return f"Move did not complete: {err or 'concurrent change'}. Reload and retry."
+                    raise ToolError("Source memory is still embedding; retry in a moment.")
+                raise ToolError(f"Move did not complete: {err or 'concurrent change'}. Reload and retry.")
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "move the item")
 
             d = resp.json() or {}
             if d.get("unchanged"):
                 return f"Context {context_id} is already in bucket {target_bucket_id} — nothing to move."
             return f"Moved context {context_id} into bucket {target_bucket_id}."
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error moving context ({type(e).__name__}): {str(e)}"
+            raise _unexpected("move the item", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Roll item back to a version", annotations=_write(destructive=True, idempotent=False))
     async def restore_context_to_version(
         context_id: str,
         version_id: str,
@@ -1404,28 +1485,23 @@ def register_tools(mcp_app):
     ) -> str:
         """
         Roll back the content of a saved item to one of its historical
-        versions. The current content gets archived (still recoverable
-        within the restore window); the chosen version becomes live.
-        No re-embedding — historical S3 vectors are kept alive until the
-        retention cron evicts them.
+        versions. The current content is archived to version history (still
+        recoverable within the bucket owner's plan restore window) and the
+        chosen version becomes current. No re-embedding is needed.
 
-        Always confirm with the user before calling. Briefly state what will
-        happen ("I'll roll back the content of X to the version from
-        <date>"), and only proceed after explicit yes.
-
-        BEFORE calling, call read_context(context_id) to get the current
-        updatedAt. Call get_context_versions to find the version_id you want
-        to roll back to.
+        version_id comes from get_context_versions. expected_updated_at must
+        be the updatedAt value returned by the latest read_context call for
+        this item; if it's stale, the call fails with a conflict.
 
         Args:
             context_id: The UUID of the saved item.
-            version_id: The UUID of the historical version to promote.
-            expected_updated_at: The updatedAt timestamp from your most
-                recent read_context call for this item.
+            version_id: The UUID of the historical version to make current.
+            expected_updated_at: The updatedAt timestamp from the most recent
+                read_context call for this item.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        context_id = _require_uuid(context_id, "context_id")
+        version_id = _require_uuid(version_id, "version_id")
 
         try:
             resp = await http_client.post(
@@ -1438,73 +1514,53 @@ def register_tools(mcp_app):
             )
 
             if resp.status_code == 403:
-                detail = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                err = (detail.get("error") or "")
-                if err == "OUTSIDE_RESTORE_WINDOW":
-                    age = detail.get("ageDays", "?")
-                    window = detail.get("windowDays", "?")
-                    still = detail.get("stillRecoverableForDays")
-                    min_plan = detail.get("minPlanRequired")
-                    msg = f"Cannot restore — this version is {age} days old; current plan allows {window} days."
-                    if still and still > 0 and min_plan:
-                        msg += f" Upgrading to {min_plan} would still allow recovery for {still} more day(s)."
-                    else:
-                        msg += " Upgrading the plan would no longer recover it."
-                    return msg
-                return "Error: You do not have permission to restore versions of this item."
+                detail = _json_body(resp)
+                if detail.get("error") == "OUTSIDE_RESTORE_WINDOW":
+                    raise ToolError(_outside_window_message(detail, "version"))
+                raise ToolError("You do not have permission to restore versions of this item.")
             if resp.status_code == 404:
-                return f"Error: Version {version_id} not found for context {context_id}."
+                raise ToolError(f"Version {version_id} not found for context {context_id}.")
             if resp.status_code == 400:
-                detail = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                err = (detail.get("error") or "").lower()
-                if "tombstone" in err or "no content" in err:
-                    return f"Error: Version {version_id} cannot be restored (no content / cleanup tombstone)."
-                return f"Error: {detail.get('error') or 'invalid request'}."
+                err = _error_detail(resp)
+                if "tombstone" in err.lower() or "no content" in err.lower():
+                    raise ToolError(f"Version {version_id} cannot be restored (it has no stored content).")
+                raise ToolError(f"{err or 'Invalid restore request'}.")
             if resp.status_code == 409:
-                detail = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                err = (detail.get("error") or "")
+                detail = _json_body(resp)
+                err = str(detail.get("error") or "")
                 if err == "SOURCE_BUSY_COPYING":
-                    return "This memory is currently being copied. Try again in a moment."
+                    raise ToolError("This memory is currently being copied. Retry in a moment.")
                 if "trash" in err.lower():
-                    return f"Context {context_id} is in the trash. Restore it from trash before reverting versions."
-                current = detail.get("currentUpdatedAt", "unknown")
-                return (
-                    f"Conflict: this item was edited since your last read.\n"
-                    f"Current updatedAt is {current}. Call read_context({context_id!r}) again, then retry."
-                )
+                    raise ToolError(f"Context {context_id} is in the trash. Restore it with restore_context before reverting versions.")
+                raise _conflict_error(detail, context_id)
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "roll the item back to the version")
 
             return f"Restored context {context_id} to version {version_id}. The prior content is archived to history."
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error restoring version ({type(e).__name__}): {str(e)}"
+            raise _unexpected("roll the item back to the version", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Rename bucket", annotations=_write(destructive=True, idempotent=True))
     async def rename_bucket(bucket_id: str, new_name: str) -> str:
         """
         Rename a memory bucket. Only the owner can rename; the new name must
         be unique among the owner's buckets.
 
-        Always confirm with the user before calling. Briefly state the change
-        ("I'll rename the bucket from X to Y"), and only proceed after
-        explicit yes.
-
         Args:
             bucket_id: The UUID of the bucket to rename.
             new_name: New name (1-200 characters, non-empty after trim).
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
-
-        if not new_name or not new_name.strip():
-            return "Error: new_name is required and must be non-empty."
+        token = _require_token()
+        bucket_id = _require_uuid(bucket_id, "bucket_id")
+        new_name = _require_bucket_name(new_name, "new_name")
 
         try:
             resp = await http_client.put(
                 f"{BACKEND_API_URL}/ai/profile/{bucket_id}",
-                json={"profileName": new_name.strip()},
+                json={"profileName": new_name},
                 headers={
                     "Authorization": f"Bearer {token}",
                     "Content-Type": "application/json",
@@ -1512,54 +1568,52 @@ def register_tools(mcp_app):
             )
 
             if resp.status_code == 404:
-                return f"Error: Bucket {bucket_id} not found, or you don't own it (only owners can rename)."
+                raise ToolError(f"Bucket {bucket_id} not found, or you don't own it (only owners can rename).")
             if resp.status_code == 409:
-                return f"Error: A bucket named {new_name.strip()!r} already exists. Pick a different name."
+                raise ToolError(f"A bucket named {new_name!r} already exists. Pick a different name.")
             if resp.status_code == 400:
-                detail = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                return f"Error: {detail.get('error') or 'invalid request'}."
+                raise ToolError(f"{_error_detail(resp) or 'Invalid rename request'}.")
             if resp.status_code != 200:
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "rename the bucket")
 
             d = resp.json() or {}
-            return f"Renamed bucket to {d.get('profileName', new_name.strip())!r} (id: {bucket_id})."
+            return f"Renamed bucket to {d.get('profileName', new_name)!r} (id: {bucket_id})."
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error renaming bucket ({type(e).__name__}): {str(e)}"
+            raise _unexpected("rename the bucket", e)
 
-    @mcp_app.tool()
+    @mcp_app.tool(title="Duplicate bucket", annotations=_write(destructive=False, idempotent=False))
     async def duplicate_bucket(
         source_bucket_id: str,
         new_name: Optional[str] = None,
     ) -> str:
         """
-        Create a fresh bucket that is a full copy of an existing one — every
-        item inside is copied in the background via the worker queue. The
-        original bucket is untouched.
+        Create a new bucket that is a full copy of an existing one. Every item
+        is copied in the background; the original bucket is untouched.
 
-        Heavy on storage and credits: duplicating an N-MB bucket consumes N
-        MB on the owner's plan, and costs 1 credit for every item copied
-        (a 200-item bucket costs 200 credits).
-
-        Always confirm with the user before calling. Say roughly: "This
-        bucket has K items totaling M MB. Duplicating creates a fresh
-        bucket with the same content and uses K credits. Proceed?" — pulling K and M from
-        get_user_memory_buckets if you don't already have them. Only call
-        after explicit yes.
+        Cost: duplicating consumes storage equal to the source bucket on the
+        owner's plan and may incur re-embedding credits — 1 credit for every
+        item copied (a 200-item bucket costs 200 credits). Item counts per
+        bucket are listed by get_user_memory_buckets.
 
         Args:
             source_bucket_id: The UUID of the bucket to duplicate.
-            new_name: Optional explicit name. If omitted, an auto-suffixed
-                name like "<source name> (2)" is derived.
+            new_name: Optional explicit name (1-200 characters). If omitted,
+                an auto-suffixed name like "<source name> (2)" is derived.
         """
-        token = current_token.get()
-        if not token:
-            return "Error: Not authenticated"
+        token = _require_token()
+        source_bucket_id = _require_uuid(source_bucket_id, "source_bucket_id")
+        if new_name is not None and new_name.strip():
+            new_name = _require_bucket_name(new_name, "new_name")
+        else:
+            new_name = None
 
         try:
             body: dict = {}
-            if new_name and new_name.strip():
-                body["newName"] = new_name.strip()
+            if new_name:
+                body["newName"] = new_name
             resp = await http_client.post(
                 f"{BACKEND_API_URL}/ai/profile/{source_bucket_id}/duplicate",
                 json=body,
@@ -1570,25 +1624,24 @@ def register_tools(mcp_app):
             )
 
             if resp.status_code == 404:
-                return f"Error: Bucket {source_bucket_id} not found."
+                raise ToolError(f"Bucket {source_bucket_id} not found.")
             if resp.status_code == 409:
-                detail = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-                err = (detail.get("error") or "")
+                err = _error_detail(resp)
                 if err == "BUCKET_NAME_TAKEN":
-                    return f"Error: A bucket named {new_name!r} already exists. Pick a different name or omit it for auto-suffix."
+                    raise ToolError(f"A bucket named {new_name!r} already exists. Pick a different name or omit it for an auto-suffixed name.")
                 if err == "NAME_SUFFIX_EXHAUSTED":
-                    return "Error: Could not derive a unique auto-name. Provide an explicit new_name."
-                return f"Error: {err or 'concurrent change'}."
+                    raise ToolError("Could not derive a unique auto-name. Provide an explicit new_name.")
+                raise ToolError(f"{err or 'Concurrent change'}. Reload and retry.")
             if resp.status_code == 507:
-                return "Error: Not enough storage on your plan to duplicate. Free space or upgrade."
+                raise ToolError("Not enough storage on the plan to duplicate this bucket. Free space or upgrade, then retry.")
             if resp.status_code not in (200, 201, 202):
-                return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
+                raise _backend_error(resp, "duplicate the bucket")
 
             d = resp.json() or {}
             # The backend answers {bucket: {id, name, itemCount}, queuedAsync: [...], ...}.
             bucket = d.get("bucket") or {}
             new_bid = bucket.get("id") or "?"
-            resolved_name = bucket.get("name") or (new_name.strip() if new_name else "?")
+            resolved_name = bucket.get("name") or new_name or "?"
             queued = len(d.get("queuedAsync") or []) or bucket.get("itemCount")
             queued_str = f" Queuing {queued} item(s) to copy in the background." if queued else ""
             return (
@@ -1596,5 +1649,7 @@ def register_tools(mcp_app):
                 f"Items become searchable as the worker finishes."
             )
 
+        except ToolError:
+            raise
         except Exception as e:
-            return f"Error duplicating bucket ({type(e).__name__}): {str(e)}"
+            raise _unexpected("duplicate the bucket", e)
