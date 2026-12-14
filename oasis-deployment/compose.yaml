@@ -9,4 +9,5 @@ services:
       HYDRA_ISSUER: https://${PLURALITY_DOMAIN}
       MCP_RESOURCE_URL: https://${PLURALITY_DOMAIN}
       BACKEND_API_URL: https://${PLURALITY_DOMAIN}/api
+      OPENAI_APPS_CHALLENGE: ${OPENAI_APPS_CHALLENGE:-}
     restart: always

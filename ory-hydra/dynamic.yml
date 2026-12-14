@@ -56,6 +56,14 @@ http:
       service: mcp-server
       middlewares: ["cors"]
 
+    # OpenAI plugin domain verification — must win over the well-known-hydra
+    # catch-all (priority 50) so the token is served by the MCP server.
+    openai-apps-challenge:
+      rule: "Path(`/.well-known/openai-apps-challenge`)"
+      entryPoints: ["mcp"]
+      service: mcp-server
+      priority: 120
+
     # ── Hydra routes ───────────────────────────────────────────────────
 
     # All OAuth2 endpoints (token, auth, revoke, register, sessions, etc.)
