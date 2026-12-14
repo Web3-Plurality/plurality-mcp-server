@@ -1,0 +1,96 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "ai-context-flow",
+  "version": "1.0.0",
+  "description": "AI Context Flow gives ChatGPT access to your personal memory: notes, documents and saved conversations organized into memory buckets. Search your saved context, read items in full, save new notes and chats, and manage version history and shared buckets from the conversation.",
+  "author": {
+    "name": "Plurality Network",
+    "url": "https://plurality.network"
+  },
+  "homepage": "https://plurality.network/ai-context-flow",
+  "repository": "https://github.com/Web3-Plurality/plurality-mcp-server",
+  "license": "MIT",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "AI Context Flow",
+        "shortDescription": "Your memory across every AI",
+        "longDescription": "AI Context Flow keeps your context in one place so you can use it with any AI assistant. Notes, documents, files and saved conversations live in memory buckets that you organize by project, client or topic. Buckets can be shared with collaborators as editors or viewers.\n\nIn ChatGPT you can search across your buckets by meaning rather than exact wording, open any saved item to read it in full, and save new notes or the current conversation to the bucket you choose.\n\nEvery edit is kept in version history, so you can see who changed an item and when, read earlier versions, and roll an item back. Deleted items go to the trash and can be restored within your plan's restore window.\n\nAn AI Context Flow account is required.",
+        "developerName": "Plurality Network",
+        "category": "Productivity",
+        "capabilities": [
+          "Search your saved memory",
+          "Save notes and conversations",
+          "Organize memory buckets",
+          "Restore earlier versions"
+        ],
+        "websiteURL": "https://plurality.network/ai-context-flow",
+        "supportURL": "https://plurality.network/support/",
+        "privacyPolicyURL": "https://plurality.network/privacy-policy/",
+        "termsOfServiceURL": "https://plurality.network/user-terms-of-service/",
+        "defaultPrompt": [
+          "What's in my memory buckets?",
+          "Search my memory for my project notes",
+          "Save this conversation to my memory"
+        ],
+        "logo": "./assets/logo.png"
+      },
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "List the user's memory buckets",
+              "prompt": "What memory buckets do I have in AI Context Flow?",
+              "tools_triggered": ["get_user_memory_buckets"],
+              "expected_behavior": "Lists the demo account's buckets, including 'Product Roadmap', with their items."
+            },
+            {
+              "description": "Semantic search across memory",
+              "prompt": "Search my memory for anything about the Q3 launch.",
+              "tools_triggered": ["search_memory"],
+              "expected_behavior": "Returns matching items from the 'Product Roadmap' bucket with short previews."
+            },
+            {
+              "description": "Read a stored item in full",
+              "prompt": "Open my Q3 launch plan note and summarize it.",
+              "tools_triggered": ["search_memory", "read_context"],
+              "expected_behavior": "Finds the note, reads its content, and gives a summary based only on that content."
+            },
+            {
+              "description": "Save a new note to a chosen bucket",
+              "prompt": "Save this to my Product Roadmap bucket: 'Beta feedback review is scheduled for next Tuesday.'",
+              "tools_triggered": ["get_user_memory_buckets", "save_memory"],
+              "expected_behavior": "Saves the note to 'Product Roadmap' and confirms with the new item's title."
+            },
+            {
+              "description": "Show version history of an item",
+              "prompt": "Show me the edit history of my Q3 launch plan note.",
+              "tools_triggered": ["search_memory", "get_context_versions"],
+              "expected_behavior": "Lists the note's versions with dates and who edited each one."
+            }
+          ],
+          "negative": [
+            {
+              "description": "General knowledge question unrelated to the user's memory",
+              "prompt": "What is the capital of Australia?"
+            },
+            {
+              "description": "Creative writing request with no reference to saved memory",
+              "prompt": "Write a short poem about autumn."
+            },
+            {
+              "description": "Live web information the plugin doesn't hold",
+              "prompt": "What's the weather in Berlin today?"
+            }
+          ]
+        },
+        "demo_recording_url": "https://TODO-owner-input.invalid/ai-context-flow-demo",
+        "commerce": false
+      },
+      "publication": {
+        "countries": [],
+        "release_notes": "Initial release."
+      }
+    }
+  }
+}

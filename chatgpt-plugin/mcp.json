@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "ai-context-flow": {
+      "type": "streamable-http",
+      "url": "https://app.plurality.network/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://app.plurality.network/oauth2/auth",
+            "tokenUrl": "https://app.plurality.network/oauth2/token",
+            "registrationUrl": "https://app.plurality.network/register",
+            "client": {
+              "mode": "dcr"
+            }
+          }
+        }
+      }
+    }
+  }
+}
