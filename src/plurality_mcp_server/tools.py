@@ -11,6 +11,51 @@ class ChatMessage(BaseModel):
     content: str = Field(description="The text content of the message")
 
 
+LATEST_VERSION_LABEL = "Version: LATEST (this is the item's current content)"
+NOT_LATEST_VERSION_LABEL = (
+    "Version: NOT THE LATEST. This is an earlier version of the item; its current content may differ. "
+    "If you use it, say that it comes from an earlier version."
+)
+
+
+# search_memory: how much of each matching chunk is shown, and how an item's
+# stored summary is introduced. The summary is written by a model from a sample
+# of the item, so it helps choose what to open but is not the item's text.
+SEARCH_PREVIEW_MAX_CHARS = 1000
+SEARCH_SUMMARY_LABEL = "Summary of the whole item (auto-generated, to help choose what to open; answer from the matching text below, not from this)"
+
+
+# Added under search results: a match is one chunk from somewhere inside an item,
+# and its neighbours are cheaper to read than the whole item.
+READ_AROUND_HINT = (
+    "To see the text around a match, call read_context with that contextId, start_chunk = the match's "
+    "chunk number minus 1 (not below 0) and limit=3. Read the whole item only when the task needs all of it."
+)
+
+
+def _version_number_label(nums) -> str:
+    """The numbers of the version that was read. Without them, a first version that is
+    current again after a restore only says "LATEST" and looks like the wrong one."""
+    nums = [n for n in (nums or []) if n is not None]
+    if not nums:
+        return ""
+    label = f"Version number: v{nums[-1]}"
+    if len(nums) > 1:
+        label += " (also " + ", ".join(f"v{n}" for n in nums[:-1]) + ": the same text, restored later)"
+    if 1 in nums:
+        label += ". This is the FIRST (original) version"
+    return label
+
+
+def _trash_label(deleted_at) -> str:
+    """Line added to a read of an item that is in the trash."""
+    return (
+        f"IN THE TRASH (deletedAt: {deleted_at}). The user deleted this item; it is not part of their "
+        "current saved knowledge. If you use it, say that it comes from a deleted item. It must be "
+        "restored before it can be edited."
+    )
+
+
 def register_tools(mcp_app):
     """Register all MCP tools on the given FastMCP app instance."""
 
@@ -224,10 +269,13 @@ def register_tools(mcp_app):
         Finds relevant content even when the query doesn't exactly match stored text.
         Searches all memory buckets by default, or specify bucket IDs to narrow scope.
         Searches across both owned and shared buckets automatically.
-        Returns results grouped by memory bucket and context, with content previews
-        and relevance scores.
-        Use this to discover which contexts contain relevant information,
-        then use read_context to get the full content.
+        Returns results grouped by memory bucket and context, with each item's
+        auto-generated summary, the matching text (up to 1000 characters per
+        match) and relevance scores. Answer from the matching text; the summary
+        only helps you judge whether an item is worth opening.
+        If a match needs more context, read around it: call read_context with
+        start_chunk = the match's chunk number minus 1 and limit=3. Read the
+        whole item only when the task needs all of it.
 
         CREDITS — each search uses a small fixed number of the user's credits
         (more than a list or a read). Run one well-phrased search instead of
@@ -279,6 +327,7 @@ def register_tools(mcp_app):
 
             # Group results by profileId → contextId
             buckets: dict = defaultdict(lambda: defaultdict(list))
+            summaries: dict = {}
             for r in results:
                 metadata = r.get("metadata", {})
                 pid = metadata.get("profileId", "unknown")
@@ -287,8 +336,15 @@ def register_tools(mcp_app):
                 chunk_index = metadata.get("chunkIndex", "?")
                 score = r.get("similarity_score", 0)
                 content = r.get("content", "").strip()
-                # Truncate long content for preview
-                preview = content[:300] + "..." if len(content) > 300 else content
+                # Truncate long content for preview. Long enough that the matching
+                # text itself usually answers the question without a follow-up read.
+                preview = (
+                    content[:SEARCH_PREVIEW_MAX_CHARS] + "..."
+                    if len(content) > SEARCH_PREVIEW_MAX_CHARS
+                    else content
+                )
+                if metadata.get("description") and ctx_id not in summaries:
+                    summaries[ctx_id] = str(metadata["description"]).strip()
 
                 buckets[pid][(ctx_id, title)].append({
                     "chunk_index": chunk_index,
@@ -304,9 +360,12 @@ def register_tools(mcp_app):
                 for (ctx_id, title), chunks in contexts.items():
                     best_score = max(c["score"] for c in chunks)
                     output_lines.append(f"\n### {title} (contextId: {ctx_id}, {len(chunks)} match(es), best score: {best_score:.2f})")
+                    if summaries.get(ctx_id):
+                        output_lines.append(f"{SEARCH_SUMMARY_LABEL}: {summaries[ctx_id]}")
                     for c in sorted(chunks, key=lambda x: x["score"], reverse=True):
                         output_lines.append(f"- [chunk {c['chunk_index']}, score: {c['score']:.2f}]: {c['preview']}")
 
+            output_lines.append(f"\n{READ_AROUND_HINT}")
             return "\n".join(output_lines)
 
         except Exception as e:
@@ -323,8 +382,14 @@ def register_tools(mcp_app):
 
         Returns the actual text content with pagination support for large documents.
         Use start_chunk and limit to read specific portions — defaults to returning
-        all content.
+        all content. To read around a search_memory match, pass start_chunk =
+        the match's chunk number minus 1 and limit=3.
         Use this after finding an item via list_items_in_memory_bucket or search_memory.
+
+        The output is labelled "Version: LATEST" (this tool always returns the
+        item's current content). An item that is in the trash is also labelled
+        "IN THE TRASH": it is not part of the user's current saved knowledge, so
+        if you use its content, say that it comes from a deleted item.
 
         CREDITS — each call uses a small fixed number of the user's credits.
         Read an item when its content is needed for the task, not to confirm
@@ -350,6 +415,11 @@ def register_tools(mcp_app):
                 },
                 headers={"Authorization": f"Bearer {token}"},
             )
+            if resp.status_code == 409 and "CONTEXT_NOT_READY" in resp.text:
+                return (
+                    "This item is still being processed, so it cannot be read in parts yet. "
+                    "Wait a few seconds and retry, or read it from the start with start_chunk=0."
+                )
             if resp.status_code != 200:
                 return f"Error: Backend API returned status {resp.status_code}: {resp.text}"
 
@@ -358,7 +428,6 @@ def register_tools(mcp_app):
             total_chunks = data.get("totalChunks", 0)
             content = data.get("content", "")
             next_chunk = data.get("nextChunk")
-            description = data.get("description", "")
             source_type = data.get("sourceType", "")
             original_file = data.get("originalFileName", "")
             updated_at = data.get("updatedAt")
@@ -372,19 +441,26 @@ def register_tools(mcp_app):
                 header_parts.append(f"[{source_type}]")
             header = " ".join(header_parts)
 
-            meta_lines = [
-                f"Chunks: {start_chunk}-{(next_chunk - 1) if next_chunk else total_chunks - 1} of {total_chunks}",
-            ]
-            if description:
-                meta_lines.append(f"Description: {description}")
+            if total_chunks is None:
+                # Not embedded yet: the backend serves the whole saved text instead of chunks.
+                meta_lines = [
+                    "Status: STILL BEING PROCESSED. The complete current text is below, but search may not "
+                    "find it yet and it cannot be edited until processing finishes, usually within a minute.",
+                ]
+            else:
+                meta_lines = [
+                    f"Chunks: {start_chunk}-{(next_chunk - 1) if next_chunk else total_chunks - 1} of {total_chunks}",
+                ]
+            # The stored summary is left out of a read: the text follows, and a model can
+            # mistake the summary for the text.
             # Surface updatedAt so mutation tools can pass it back as expected_updated_at.
             if updated_at:
                 meta_lines.append(f"updatedAt: {updated_at}")
+            # read_context always serves the current version. Say so, and say when
+            # the item is in the trash, so the client model can answer accordingly.
+            meta_lines.append(LATEST_VERSION_LABEL)
             if deleted_at:
-                meta_lines.append(
-                    f"⚠️ This item is in the trash (deletedAt: {deleted_at}). "
-                    f"It must be restored via the UI before it can be edited."
-                )
+                meta_lines.append(_trash_label(deleted_at))
             meta = "\n".join(meta_lines)
 
             result = f"{header}\n{meta}\n\n{content}"
@@ -419,9 +495,7 @@ def register_tools(mcp_app):
           the content is, and a save with both costs the minimum of 3 credits
           at any size.
         - To correct or extend something already saved, update that item with
-          replace_context_content instead of saving a second copy. An edit
-          that changes less than half of the text costs the minimum of 3
-          credits.
+          replace_context_content instead of saving a second copy.
         - Put related notes from one task into one item instead of saving many
           small items.
         - The response below confirms the save and returns the contextId. Do
@@ -458,10 +532,11 @@ def register_tools(mcp_app):
             filename = f"{title}.txt" if title else f"MCP saved text - {ts}.txt"
             files = {"file": (filename, content_bytes, "text/plain")}
             form = {"profileId": profile_id}
-            # Same rule as the inline path: title + description together let the
-            # backend skip the LLM call, so the save costs only the minimum charge.
-            if title and title.strip() and description and description.strip():
+            # Same rule as the inline path: each is used when given, and both together
+            # let the backend skip the LLM call, so the save costs only the minimum charge.
+            if title and title.strip():
                 form["title"] = title.strip()
+            if description and description.strip():
                 form["description"] = description.strip()
             upload_resp = await http_client.post(
                 f"{BACKEND_API_URL}/ai/context/upload-file",
@@ -906,12 +981,16 @@ def register_tools(mcp_app):
         read_context to get the current content, then call this with
         the combined text (old + new).
 
-        CREDITS — an edit that changes less than half of the text keeps the
-        existing description and costs the minimum of 3 credits. When more
-        than half of the text changes, a new description is generated, which
-        costs more. Prefer this tool over save_memory when the user corrects
-        or extends an item that already exists: it avoids a duplicate item
-        and is usually the cheaper call. On embedding failure, no credits are charged and the
+        The item's description is rewritten to match the new text on every
+        edit, however small, and this also replaces a description written by
+        hand. Only an edit that changes nothing but spaces or empty lines
+        keeps it.
+
+        CREDITS — an edit costs at least 3 credits; writing the new
+        description is most of the cost, so make all changes in one edit
+        instead of several small ones. Prefer this tool over save_memory when
+        the user corrects or extends an item that already exists: it avoids a
+        duplicate item. On embedding failure, no credits are charged and the
         original content remains intact.
 
         BEFORE calling this tool, call read_context(context_id) to fetch
@@ -933,20 +1012,15 @@ def register_tools(mcp_app):
         if not content or not content.strip():
             return "Error: content cannot be empty"
 
-        # Route by content size: small edits land on the synchronous /replace-raw-context
-        # (returns when embedding completes). Larger payloads upload via the async
-        # /file-replace path, which returns 202 immediately and embeds via the worker.
+        # Every edit goes to /replace-raw-context. The backend decides by size: small
+        # text is embedded before it answers (200), larger text is handed to the
+        # embedding workers (202). Either way the item stays what it was: a text, a chat
+        # or a file with its own name.
         #
-        # 25 KB matches the first-party UI threshold. The backend's sync ceiling
-        # is 500 KB, but a sync embed at that size runs 30s+ end-to-end and
-        # blows past most MCP client tool-call timeouts. Anything bigger goes
-        # async and the worker handles it — the model gets an immediate 202
-        # acknowledgement instead of a dropped request.
-        content_bytes = content.encode("utf-8")
-        SMALL_EDIT_MAX_BYTES = 25_000
-
+        # /file-replace is only for text above that route's size cap (413). It turns the
+        # item into a file.
         async def file_replace():
-            files = {"file": ("memory.txt", content_bytes, "text/plain")}
+            files = {"file": ("memory.txt", content.encode("utf-8"), "text/plain")}
             data = {"lastSeenUpdatedAt": expected_updated_at}
             return await http_client.post(
                 f"{BACKEND_API_URL}/ai/context/{context_id}/file-replace",
@@ -957,23 +1031,16 @@ def register_tools(mcp_app):
             )
 
         try:
-            if len(content_bytes) <= SMALL_EDIT_MAX_BYTES:
-                resp = await http_client.post(
-                    f"{BACKEND_API_URL}/ai/context/{context_id}/replace-raw-context",
-                    json={"content": content, "lastSeenUpdatedAt": expected_updated_at},
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": "application/json",
-                    },
-                    timeout=180.0,
-                )
-                # Belt-and-suspenders: if the backend's raw-text ceiling is ever
-                # tuned below our 25 KB pre-check, silently retry via the async
-                # path instead of bouncing the call back to the model. Matches
-                # the 413 fallback in save_memory.
-                if resp.status_code == 413:
-                    resp = await file_replace()
-            else:
+            resp = await http_client.post(
+                f"{BACKEND_API_URL}/ai/context/{context_id}/replace-raw-context",
+                json={"content": content, "lastSeenUpdatedAt": expected_updated_at},
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                timeout=180.0,
+            )
+            if resp.status_code == 413:
                 resp = await file_replace()
 
             if resp.status_code == 409:
@@ -1008,7 +1075,7 @@ def register_tools(mcp_app):
 
             data = resp.json()
 
-            # Async path (file-replace, 202): backend returned immediately;
+            # Large text (202): backend returned immediately;
             # worker will embed in the background.
             if resp.status_code == 202:
                 new_version_id = data.get("currentVersionId")
@@ -1050,10 +1117,15 @@ def register_tools(mcp_app):
         """
         List the version history of a saved item.
 
-        Returns each version's id, ordinal versionNum, edit timestamp, who
+        Returns each version's id, version number(s), edit timestamp, who
         edited it, title/description at that point, and whether it can be
         restored right now under the bucket owner's plan (with the upgrade
         plan needed when it's outside the current window).
+
+        Version numbers never change. Restoring an earlier version gives it a
+        new, higher number and it keeps its old one, so an entry can list
+        several (for example "v4 (also v1)"). For "what was in version N",
+        read the entry that lists vN.
 
         Use this when the user asks "what did this look like before", "who
         changed this", or wants to roll back. Pair with read_context_version
@@ -1083,10 +1155,21 @@ def register_tools(mcp_app):
             if not versions:
                 return f"No version history for context {context_id}."
 
-            lines = [f"Version history for context {context_id} ({len(versions)} entries):"]
+            lines = [
+                f"Version history for context {context_id} ({len(versions)} entries):",
+                "Version numbers never change. A version that was restored keeps its old number and also gets a new, higher one, so one entry can list several numbers; \"version N\" means the entry that lists vN.",
+                "Entries are ordered by when they last became current, so the bottom one is not necessarily the first version. The first (original) version is v1.",
+            ]
+            if not any(1 in (v.get("versionNums") or [v.get("versionNum")]) for v in versions):
+                lines.append("v1 is no longer kept, so the text of the first version cannot be read.")
             for v in versions:
                 vid = v.get("id", "?")
-                vnum = v.get("versionNum", "?")
+                vnum = v.get("versionNum")
+                # A version restored at some point carries more than one number.
+                other_nums = [n for n in (v.get("versionNums") or []) if n != vnum]
+                vlabel = f"v{vnum}" if vnum is not None else "unnumbered (a save that has not finished, or was not kept)"
+                if other_nums:
+                    vlabel += " (also " + ", ".join(f"v{n}" for n in other_nums) + ")"
                 edited_at = v.get("editedAt", "?")
                 eb = (v.get("editedBy") or {})
                 who = eb.get("name") or eb.get("email") or "unknown"
@@ -1097,6 +1180,10 @@ def register_tools(mcp_app):
                 flags = []
                 if is_current:
                     flags.append("CURRENT")
+                if 1 in (v.get("versionNums") or [vnum]):
+                    flags.append("FIRST VERSION")
+                if v.get("restoredFromVersionNum") is not None:
+                    flags.append(f"restored from v{v.get('restoredFromVersionNum')}")
                 if not is_current:
                     if restorable:
                         flags.append("restorable")
@@ -1110,7 +1197,7 @@ def register_tools(mcp_app):
                         tag += ")"
                         flags.append(tag)
                 flag_str = f" [{', '.join(flags)}]" if flags else ""
-                line = f"- v{vnum} (id: {vid}){flag_str}: {title}"
+                line = f"- {vlabel} (id: {vid}){flag_str}: {title}"
                 line += f"\n  editedAt: {edited_at} by {who}"
                 if src:
                     line += f" via {src}"
@@ -1121,17 +1208,35 @@ def register_tools(mcp_app):
             return f"Error fetching versions ({type(e).__name__}): {str(e)}"
 
     @mcp_app.tool()
-    async def read_context_version(context_id: str, version_id: str) -> str:
+    async def read_context_version(
+        context_id: str,
+        version_id: str,
+        start_char: int = 0,
+        max_chars: int = 40000,
+    ) -> str:
         """
-        Read the full content of a specific historical version of a saved item.
+        Read the content of a specific historical version of a saved item.
 
         The version_id comes from get_context_versions. Tombstones and
         content-fetch-failed backfill rows return empty content. The current
         version is also fetchable.
 
+        The text comes in pages of max_chars characters. When there is more,
+        the output ends with the start_char to pass for the next page. Read
+        further pages only when the task needs them: each call uses a small
+        fixed number of the user's credits.
+
+        The output is labelled "Version: LATEST" or "Version: NOT THE LATEST",
+        plus "IN THE TRASH" when the item is deleted. An earlier version is not
+        the item's current content: use it for questions about the item's
+        history, and say that it is an earlier version when you use it.
+
         Args:
             context_id: The UUID of the saved item.
             version_id: The UUID of the specific version snapshot.
+            start_char: Character position to start reading from (default: 0).
+            max_chars: Maximum characters to return in this call
+                (default: 40000, at most 200000).
         """
         token = current_token.get()
         if not token:
@@ -1140,6 +1245,10 @@ def register_tools(mcp_app):
         try:
             resp = await http_client.get(
                 f"{BACKEND_API_URL}/ai/context/{context_id}/versions/{version_id}/content",
+                params={
+                    "offset": max(0, start_char),
+                    "limit": max_chars if max_chars > 0 else 40000,
+                },
                 headers={"Authorization": f"Bearer {token}"},
             )
             if resp.status_code == 404:
@@ -1149,17 +1258,38 @@ def register_tools(mcp_app):
 
             d = resp.json() or {}
             title = d.get("title") or "(untitled)"
-            desc = d.get("description") or ""
             edited_at = d.get("editedAt") or "?"
             content = d.get("content") or ""
 
+            # The stored summary is left out of a read: the text follows, and a model can
+            # mistake the summary for the text.
             header = f"**{title}**"
-            if desc:
-                header += f"\n_{desc}_"
             header += f"\neditedAt: {edited_at}"
+            number_label = _version_number_label(d.get("versionNums"))
+            if number_label:
+                header += f"\n{number_label}"
+            if d.get("isCurrent") is True:
+                header += f"\n{LATEST_VERSION_LABEL}"
+            elif d.get("isCurrent") is False:
+                header += f"\n{NOT_LATEST_VERSION_LABEL}"
+            if d.get("deletedAt"):
+                header += f"\n{_trash_label(d.get('deletedAt'))}"
+            total_chars = d.get("totalChars")
+            next_offset = d.get("nextOffset")
+            page_start = d.get("offset") or 0
             if not content:
+                if total_chars and page_start >= total_chars:
+                    return f"{header}\n\n(no more content: this version has {total_chars} characters)"
                 return f"{header}\n\n(version has no content — likely a tombstone or backfill failure)"
-            return f"{header}\n\n{content}"
+            if isinstance(total_chars, int):
+                header += f"\nCharacters: {page_start}-{next_offset if next_offset is not None else total_chars} of {total_chars}"
+            result = f"{header}\n\n{content}"
+            if next_offset is not None:
+                result += (
+                    f"\n\n---\n_More content available. Call read_context_version with "
+                    f"start_char={next_offset} to continue._"
+                )
+            return result
 
         except Exception as e:
             return f"Error reading version ({type(e).__name__}): {str(e)}"
@@ -1213,6 +1343,12 @@ def register_tools(mcp_app):
                     suffix = f" — {tgt_type}"
                     if tgt_id:
                         suffix += f" {tgt_id}"
+                meta = ev.get("metadata") or {}
+                if action == "context_version_restored" and meta.get("restoredFromVersionNum") is not None:
+                    suffix += f" (went back to v{meta['restoredFromVersionNum']}"
+                    if meta.get("restoredAsVersionNum") is not None:
+                        suffix += f", now also v{meta['restoredAsVersionNum']}"
+                    suffix += ")"
                 lines.append(f"- {when}: {who} {action}{suffix}")
             return "\n".join(lines)
 
