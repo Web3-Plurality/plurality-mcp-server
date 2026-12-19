@@ -1,3 +1,10 @@
+# [1.7.0](https://github.com/Web3-Plurality/plurality-mcp-server/compare/v1.6.0...v1.7.0) (2026-12-19)
+
+
+### Features
+
+* **tools:** version numbers, large edits via backend, reads while processing ([9946d30](https://github.com/Web3-Plurality/plurality-mcp-server/commit/9946d304bd9a5a92169e548adf2fda97e18fe38d))
+
 # [1.6.0](https://github.com/Web3-Plurality/plurality-mcp-server/compare/v1.5.3...v1.6.0) (2026-12-08)
 
 
