@@ -27,6 +27,12 @@ NOT_LATEST_VERSION_LABEL = (
 # stored summary is introduced. The summary is written by a model from a sample
 # of the item, so it helps choose what to open but is not the item's text.
 SEARCH_PREVIEW_MAX_CHARS = 1000
+
+# read_context on an item that is still being processed: the backend only serves the
+# whole saved text (from start_chunk=0) because no chunks exist yet. The server pages
+# it itself, counting one "chunk" as this many characters, so `limit` still bounds the
+# size of the answer.
+PROCESSING_CHUNK_CHARS = 1500
 SEARCH_SUMMARY_LABEL = "Summary of the whole item (auto-generated, to help choose what to open; answer from the matching text below, not from this)"
 
 
@@ -92,9 +98,18 @@ def _require_uuid(value: str, name: str) -> str:
         return str(uuid.UUID(str(value)))
     except (ValueError, TypeError, AttributeError):
         raise ToolError(
-            f"{name} must be a UUID (got {str(value)[:60]!r}). Get valid IDs from "
-            f"get_user_memory_buckets or list_items_in_memory_bucket."
+            f"{name} must be a UUID (got {str(value)[:60]!r}). {_id_source_hint(name)}"
         )
+
+
+def _id_source_hint(name: str) -> str:
+    """Where a valid ID of this kind comes from, for the error message."""
+    if name == "version_id":
+        return "Get valid version IDs from get_context_versions."
+    if name == "context_id":
+        return "Get valid item IDs from get_user_memory_buckets, list_items_in_memory_bucket or search_memory."
+    # bucket_id, profile_id, profile_ids entry, source_bucket_id, target_bucket_id
+    return "Get valid bucket IDs from get_user_memory_buckets."
 
 
 def _require_bucket_name(value: Optional[str], name: str) -> str:
@@ -157,6 +172,13 @@ def _require_token() -> str:
 
 
 def _conflict_error(detail: dict, context_id: str) -> ToolError:
+    # The backend also answers 409 while a copy of this item is running. Nothing
+    # was edited then, so a fresh read would not help.
+    if detail.get("error") == "SOURCE_BUSY_COPYING":
+        return ToolError(
+            "This item is being copied right now, so it cannot be changed until the copy "
+            "finishes. Nothing was changed. Retry in a moment with the same updatedAt."
+        )
     current = detail.get("currentUpdatedAt", "unknown")
     return ToolError(
         f"Conflict: this item was edited after your last read. "
@@ -506,6 +528,10 @@ def register_tools(mcp_app):
         The returned updatedAt is the value the edit tools expect as
         expected_updated_at.
 
+        While an item is still being processed (usually under a minute after a
+        large save or edit), the text is paged by characters instead of chunks
+        and the output says so.
+
         The output is labelled "Version: LATEST" (this tool always returns the
         item's current content). An item that is in the trash is also labelled
         "IN THE TRASH": it is not part of the user's current saved knowledge, so
@@ -527,24 +553,41 @@ def register_tools(mcp_app):
         start_chunk = max(0, start_chunk)
         limit = max(1, min(100, limit))
 
-        try:
-            resp = await http_client.get(
+        async def fetch(first_chunk: int):
+            return await http_client.get(
                 f"{BACKEND_API_URL}/ai/context/{context_id}/content",
                 params={
-                    "startChunk": start_chunk,
+                    "startChunk": first_chunk,
                     "limit": limit,
                 },
                 headers={"Authorization": f"Bearer {token}"},
             )
+
+        try:
+            resp = await fetch(start_chunk)
+            # A later page of an item that is still being processed: no chunks exist yet,
+            # so the backend refuses it. Fetch the whole saved text instead; it is paged below.
+            if resp.status_code == 409 and start_chunk > 0 and "CONTEXT_NOT_READY" in resp.text:
+                resp = await fetch(0)
+                if resp.status_code == 200 and (resp.json() or {}).get("totalChunks") is not None:
+                    # Processing finished in between: real chunks exist now.
+                    resp = await fetch(start_chunk)
             if resp.status_code == 404:
+                if _error_detail(resp).startswith("No content found"):
+                    if start_chunk > 0:
+                        raise ToolError(
+                            f"There is no content from start_chunk={start_chunk}: this item has fewer chunks. "
+                            f"Read it from start_chunk=0 to see how many chunks it has."
+                        )
+                    raise ToolError(f"Context {context_id} has no readable content.")
                 raise ToolError(f"Context {context_id} not found, or you do not have access to it.")
             if resp.status_code == 409:
-                if "CONTEXT_NOT_READY" in resp.text:
-                    raise ToolError(
-                        "This item is still being processed, so it cannot be read in parts yet. "
-                        "Wait a few seconds and retry, or read it from the start with start_chunk=0."
-                    )
                 detail = _json_body(resp)
+                if detail.get("error") == "CONTEXT_IN_ERROR":
+                    raise ToolError(
+                        "This item failed to process, so its content cannot be read. "
+                        "It has to be saved again."
+                    )
                 msg = detail.get("message") or "This memory is still being processed."
                 raise ToolError(f"{str(msg)[:300]} Retry in a moment.")
             if resp.status_code != 200:
@@ -570,9 +613,23 @@ def register_tools(mcp_app):
 
             if total_chunks is None:
                 # Not embedded yet: the backend serves the whole saved text instead of chunks.
+                # Page it here so `limit` still bounds the answer.
+                total_chars = len(content)
+                page_start = min(start_chunk * PROCESSING_CHUNK_CHARS, total_chars)
+                page_end = min(page_start + limit * PROCESSING_CHUNK_CHARS, total_chars)
+                if start_chunk > 0 and page_start >= total_chars:
+                    raise ToolError(
+                        f"There is no content from start_chunk={start_chunk}: this item has "
+                        f"{total_chars} characters. Read it from start_chunk=0."
+                    )
+                content = content[page_start:page_end]
+                next_chunk = start_chunk + limit if page_end < total_chars else None
                 meta_lines = [
-                    "Status: STILL BEING PROCESSED. The complete current text is below, but search may not "
-                    "find it yet and it cannot be edited until processing finishes, usually within a minute.",
+                    "Status: STILL BEING PROCESSED. The current text is below, but search may not find it "
+                    "yet and it cannot be edited until processing finishes, usually within a minute.",
+                    f"Characters: {page_start}-{page_end} of {total_chars} (while processing, one chunk "
+                    f"counts as {PROCESSING_CHUNK_CHARS} characters; once processing finishes, chunk "
+                    f"numbers change, so continue from start_chunk=0 then)",
                 ]
             else:
                 meta_lines = []
@@ -1486,13 +1543,18 @@ def register_tools(mcp_app):
 
             d = resp.json() or {}
             shares = d.get("shares") or []
+            # Only the owner can call this, so the caller is the owner.
+            owner_line = "- You (owner)"
             if not shares:
-                return f"Bucket {bucket_id} is not shared with anyone yet."
+                return (
+                    f"Access list for bucket {bucket_id}:\n{owner_line}\n"
+                    f"It is not shared with anyone else yet."
+                )
 
-            lines = [f"Access list for bucket {bucket_id} ({len(shares)} collaborator(s)):"]
+            lines = [f"Access list for bucket {bucket_id} (owner + {len(shares)} collaborator(s)):", owner_line]
             for s in shares:
                 user = (s.get("user") or {})
-                who = user.get("name") or user.get("email") or "unknown user"
+                who = user.get("name") or user.get("email") or user.get("wallet") or "unknown user"
                 role = s.get("role", "?")
                 created = s.get("createdAt", "?")
                 lines.append(f"- {who} ({role}) — added {created}")
