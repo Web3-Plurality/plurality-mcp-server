@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ai-context-flow",
   "version": "1.0.0",
-  "description": "AI Context Flow gives ChatGPT access to your personal memory: notes, documents and saved conversations organized into memory buckets. Search your saved context, read items in full, save new notes and chats, and manage version history and shared buckets from the conversation.",
+  "description": "AI Context Flow gives ChatGPT access to your personal memory: notes, documents and saved conversations organized into memory buckets. Search your saved context, read items in full, save new notes, and manage version history and shared buckets from the conversation.",
   "author": {
     "name": "Plurality Network",
     "url": "https://plurality.network"
@@ -15,12 +15,12 @@
       "interface": {
         "displayName": "AI Context Flow",
         "shortDescription": "Your memory across every AI",
-        "longDescription": "AI Context Flow keeps your context in one place so you can use it with any AI assistant. Notes, documents, files and saved conversations live in memory buckets that you organize by project, client or topic. Buckets can be shared with collaborators as editors or viewers.\n\nIn ChatGPT you can search across your buckets by meaning rather than exact wording, open any saved item to read it in full, and save new notes or the current conversation to the bucket you choose.\n\nEvery edit is kept in version history, so you can see who changed an item and when, read earlier versions, and roll an item back. Deleted items go to the trash and can be restored within your plan's restore window.\n\nAn AI Context Flow account is required.",
+        "longDescription": "AI Context Flow keeps your context in one place so you can use it with any AI assistant. Notes, documents, files and saved conversations live in memory buckets that you organize by project, client or topic. Buckets can be shared with collaborators as editors or viewers.\n\nIn ChatGPT you can search across your buckets by meaning rather than exact wording, open any saved item to read it in full, and save new notes or key points from the current chat to the bucket you choose.\n\nEvery edit is kept in version history, so you can see who changed an item and when, read earlier versions, and roll an item back. Deleted items go to the trash and can be restored within your plan's restore window.\n\nAn AI Context Flow account is required.",
         "developerName": "Plurality Network",
         "category": "Productivity",
         "capabilities": [
           "Search your saved memory",
-          "Save notes and conversations",
+          "Save notes",
           "Organize memory buckets",
           "Restore earlier versions"
         ],
@@ -31,7 +31,7 @@
         "defaultPrompt": [
           "What's in my memory buckets?",
           "Search my memory for my project notes",
-          "Save this conversation to my memory"
+          "Save the key points of this chat to my memory"
         ],
         "logo": "./assets/logo.png"
       },

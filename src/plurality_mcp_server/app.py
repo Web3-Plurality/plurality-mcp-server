@@ -1,16 +1,27 @@
 import asyncio
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from plurality_mcp_server.auth import JWTAuthMiddleware, prewarm_jwks
-from plurality_mcp_server.tools import register_tools
+from plurality_mcp_server.tools import REMOVED_TOOLS, register_tools
+
+
+class MemoryMCP(FastMCP):
+    """FastMCP that explains what to use when a removed tool is called."""
+
+    async def call_tool(self, name, arguments):
+        if name in REMOVED_TOOLS:
+            raise ToolError(REMOVED_TOOLS[name])
+        return await super().call_tool(name, arguments)
+
 
 # ── MCP app ──
 # host="0.0.0.0" for container networking. Authentication is enforced by the
 # JWT/PAT auth middleware wrapped around the ASGI app below.
 # `name` is what clients see in serverInfo; it does not affect the /mcp path.
-mcp_app = FastMCP(
+mcp_app = MemoryMCP(
     name="AI Context Flow",
     stateless_http=True,
     json_response=True,
@@ -57,7 +68,9 @@ async def _app_with_jwks_prewarm(scope, receive, send):
         headers = {k.decode(): v.decode() for k, v in scope.get("headers", [])}
         # Never log any part of the Authorization header (PATs/JWTs).
         has_auth = "authorization" in headers
-        print(f"[REQ] {method} {path} | auth={'present' if has_auth else 'none'}", flush=True)
+        # The User-Agent shows which apps client_app.py does not recognise yet.
+        agent = "".join(c for c in headers.get("user-agent", "") if c.isprintable())[:80]
+        print(f"[REQ] {method} {path} | auth={'present' if has_auth else 'none'} | agent={agent or 'none'}", flush=True)
 
         # Capture the response status
         async def _send_wrapper(message):

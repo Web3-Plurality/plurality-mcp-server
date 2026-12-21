@@ -7,7 +7,7 @@ import sys
 
 from plurality_mcp_server.app import mcp_app
 
-EXPECTED_TOOL_COUNT = 20
+EXPECTED_TOOL_COUNT = 19
 
 
 async def main() -> int:

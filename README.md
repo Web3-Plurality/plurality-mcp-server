@@ -50,7 +50,7 @@ Works with Claude Desktop, Claude Code, ChatGPT, Cursor, and any MCP-compatible 
 
 ## Tools
 
-All 20 tools carry MCP annotations (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). Every tool talks only to the AI Context Flow backend (`openWorldHint: false`). Clients such as Claude and ChatGPT run read-only tools without a prompt and ask for confirmation before destructive ones.
+All 19 tools carry MCP annotations (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). Every tool talks only to the AI Context Flow backend (`openWorldHint: false`). Clients such as Claude and ChatGPT run read-only tools without a prompt and ask for confirmation before destructive ones.
 
 ### Read
 
@@ -72,7 +72,6 @@ Not destructive: these tools add data and don't overwrite or remove anything.
 | Tool | Title | Description |
 |------|-------|-------------|
 | `save_memory` | Save text to memory | Save text as a new item in a bucket |
-| `save_conversation` | Save conversation to memory | Save the messages the user asks to keep as a new item |
 | `create_memory_bucket` | Create memory bucket | Create a new, empty bucket |
 | `copy_context` | Copy item to another bucket | Copy an item into another bucket; the original stays in place |
 | `duplicate_bucket` | Duplicate bucket | Copy a whole bucket and all its items into a new bucket |
@@ -149,7 +148,7 @@ The server uses [Ory Hydra](https://www.ory.sh/hydra/) as the OAuth2/OIDC provid
 
 ## Privacy & data handling
 
-- **What is stored:** only content the user explicitly saves through `save_memory` or `save_conversation` (and edits made through the edit tools). `save_conversation` stores exactly the messages the client passes in; the server never reads a client's chat history on its own.
+- **What is stored:** only content the user explicitly saves through `save_memory` (and edits made through the edit tools). The server stores exactly the text the client passes in and never reads a client's chat history.
 - **What this server keeps:** nothing. It is stateless. It forwards each authenticated request to the AI Context Flow backend, which stores memory buckets with encryption at rest.
 - **Logs:** request logs record method, path, status code and user ID. Access tokens and Personal Access Tokens never appear in logs, not even partially.
 - **Shared buckets:** collaborators on a shared bucket can see each other's names or emails in version history, activity and access lists.

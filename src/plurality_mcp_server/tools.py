@@ -1,19 +1,24 @@
 import uuid
 from collections import defaultdict
 from datetime import datetime
-from typing import Optional, List, Literal
+from typing import Optional, List
 
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel, Field
 
-from plurality_mcp_server.config import http_client, current_token, BACKEND_API_URL
+from plurality_mcp_server.config import http_client, current_client, current_token, BACKEND_API_URL
 
 
-class ChatMessage(BaseModel):
-    """A single message in a conversation."""
-    role: Literal["user", "assistant"] = Field(description="The role of the message sender")
-    content: str = Field(description="The text content of the message")
+# Tools that were removed, with what to do instead. Clients can hold an older tool
+# list, or have a name hard-coded, so a call to one of these gets this message
+# instead of a bare "Unknown tool". They do not appear in tools/list.
+REMOVED_TOOLS = {
+    "save_conversation": (
+        "save_conversation has been removed and nothing was saved. Use save_memory instead, "
+        "with the same profile_id. Put the text the user wants to keep in content, and add "
+        "a title and description."
+    ),
+}
 
 
 LATEST_VERSION_LABEL = "Version: LATEST (this is the item's current content)"
@@ -27,6 +32,10 @@ NOT_LATEST_VERSION_LABEL = (
 # stored summary is introduced. The summary is written by a model from a sample
 # of the item, so it helps choose what to open but is not the item's text.
 SEARCH_PREVIEW_MAX_CHARS = 1000
+
+# get_user_memory_buckets shows this many items per bucket, to keep it short for
+# accounts with many items.
+BUCKET_LIST_MAX_ITEMS = 10
 
 # read_context on an item that is still being processed: the backend only serves the
 # whole saved text (from start_chunk=0) because no chunks exist yet. The server pages
@@ -236,18 +245,20 @@ def register_tools(mcp_app):
         List the authenticated user's memory buckets (AI profiles) together
         with the items inside each one.
 
+        Shows up to 10 items per bucket, newest first, and how many more there
+        are. list_items_in_memory_bucket returns all items of one bucket.
+
         Default mode shows active items per bucket (title, contextId,
         updatedAt, short description). Trash mode (include_trashed=True)
         shows only trashed items per bucket with their deletedAt timestamps;
         their contextIds can be passed to restore_context.
 
-        The output includes every contextId and updatedAt value that the edit
-        tools need, so an item named by title can be located here without a
-        separate list_items_in_memory_bucket call.
+        Each item shown comes with the contextId and updatedAt values that the
+        edit tools need.
 
-        Item titles and descriptions are stored in their original language,
-        so this listing is also the reliable way to find items for
-        non-English queries (search_memory is English-optimized).
+        Item titles and descriptions are stored in their original language, so
+        for non-English queries this listing and list_items_in_memory_bucket
+        are more reliable than search_memory (which is English-optimized).
 
         Returns both owned buckets and buckets shared with the user. Each
         bucket has a `role` ('owner', 'editor', or 'viewer'); shared buckets
@@ -275,7 +286,14 @@ def register_tools(mcp_app):
             shared = data.get("shared") or []
 
             if not owned and not shared:
-                return "No memory buckets found. The user hasn't created any yet."
+                if include_trashed:
+                    return "No memory buckets found, so there are no trashed items either."
+                return (
+                    "This account has no memory buckets yet, so nothing is saved. Memories are "
+                    "stored in buckets, for example one per project or topic. To save something, "
+                    "create a bucket with create_memory_bucket (ask the user what to name it), "
+                    "then use save_memory with the new bucket's ID."
+                )
 
             item_label = "trashed item" if include_trashed else "item"
 
@@ -286,8 +304,15 @@ def register_tools(mcp_app):
                 items = b.get("items") or []
                 if not items:
                     return header + ("\n  (no trashed items)" if include_trashed else "\n  (empty)")
-                item_lines = "\n".join(_format_bucket_item_line(it) for it in items)
-                return header + "\n" + item_lines
+                lines = [_format_bucket_item_line(it) for it in items[:BUCKET_LIST_MAX_ITEMS]]
+                hidden = len(items) - len(lines)
+                if hidden > 0:
+                    trash_arg = ", include_trashed=true" if include_trashed else ""
+                    lines.append(
+                        f"  ... and {hidden} more. All items: "
+                        f"list_items_in_memory_bucket(profile_id={b.get('id', '?')}{trash_arg})"
+                    )
+                return header + "\n" + "\n".join(lines)
 
             parts = []
             if owned:
@@ -667,11 +692,13 @@ def register_tools(mcp_app):
         profile_id: str,
         content: str,
         title: Optional[str] = None,
-        source_platform: str = "unknown",
         description: Optional[str] = None,
     ) -> str:
         """
         Save text content as a new item in a memory bucket.
+
+        To save something from the current chat, pass only the part the user
+        wants to keep, for example a summary or a decision.
 
         Saves to the bucket given by profile_id. Bucket IDs come from
         get_user_memory_buckets; create_memory_bucket creates a new one.
@@ -694,8 +721,6 @@ def register_tools(mcp_app):
             content: The text content to save.
             title: A short title for this memory (2 to 6 words). If not provided,
                    one is generated automatically from the content.
-            source_platform: The name of this MCP client platform
-                             (e.g. "claude", "chatgpt", "cursor").
             description: A summary of the content shown in the user's memory list:
                          3 to 5 short bullet points, each on its own line starting
                          with "• ", in the same language as the content. Max 1000
@@ -768,7 +793,7 @@ def register_tools(mcp_app):
             body = {
                 "profileId": profile_id,
                 "context": content,
-                "sourcePlatform": f"mcp-{source_platform}",
+                "sourcePlatform": f"mcp-{current_client.get()}",
             }
             if title:
                 body["title"] = title
@@ -813,103 +838,14 @@ def register_tools(mcp_app):
         except Exception as e:
             raise _unexpected("save the memory", e)
 
-    @mcp_app.tool(title="Save conversation to memory", annotations=_write(destructive=False, idempotent=False))
-    async def save_conversation(
-        profile_id: str,
-        chat_history: List[ChatMessage],
-        title: Optional[str] = None,
-        source_platform: str = "unknown",
-        description: Optional[str] = None,
-    ) -> str:
-        """
-        Save a conversation (chat history) as a new item in a memory bucket.
-
-        Use only when the user asks to save the conversation. Saves exactly
-        the messages passed in chat_history.
-
-        Saves to the bucket given by profile_id. Bucket IDs come from
-        get_user_memory_buckets; create_memory_bucket creates a new one.
-        Returns the new item's title, contextId and message count.
-
-        Credits: most of the cost of a save is generating the title and
-        description. A save that includes both `title` and `description`
-        costs the minimum of 3 credits. To keep only an outcome (a decision,
-        a summary, a piece of text) rather than the conversation itself, use
-        save_memory.
-
-        Args:
-            profile_id: The ID of the memory bucket to save to (required).
-            chat_history: List of chat messages, each with 'role' ("user" or "assistant")
-                          and 'content' (the message text).
-            title: Optional custom title for this conversation. If not provided, a title
-                   is generated automatically from the conversation content.
-            source_platform: The name of this MCP client platform
-                             (e.g. "claude", "chatgpt", "cursor").
-            description: A summary of the conversation shown in the user's memory
-                         list: 2 to 3 plain sentences in the language of the
-                         conversation. Max 1000 characters. If not provided, one
-                         is generated automatically.
-        """
-        token = _require_token()
-        profile_id = _require_uuid(profile_id, "profile_id")
-        if not chat_history:
-            raise ToolError("chat_history must contain at least one message.")
-
-        try:
-            body = {
-                "profileId": profile_id,
-                "chatHistory": [msg.model_dump() for msg in chat_history],
-                "platform": f"mcp-{source_platform}",
-            }
-            if title:
-                body["title"] = title
-            # Title + description together let the backend skip the LLM call that
-            # would otherwise generate them, which is nearly all of the credit cost of a save.
-            if description and description.strip():
-                body["description"] = description.strip()
-
-            resp = await http_client.post(
-                f"{BACKEND_API_URL}/ai/context/add-chat-context",
-                json=body,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                },
-                timeout=120.0,
-            )
-            if resp.status_code != 200:
-                raise _backend_error(resp, "save the conversation")
-
-            data = resp.json()
-            title = data.get("title", "Untitled")
-            ctx_id = data.get("contextId", "unknown")
-            desc = data.get("description", "")
-            pid = data.get("profileId", profile_id)
-            msg_count = len(chat_history)
-
-            result = f"Conversation saved successfully!\n\n"
-            result += f"- **Title:** {title}\n"
-            result += f"- **Context ID:** {ctx_id}\n"
-            result += f"- **Bucket ID:** {pid}\n"
-            result += f"- **Messages:** {msg_count}\n"
-            if desc:
-                result += f"- **Description:** {desc}\n"
-
-            return result
-
-        except ToolError:
-            raise
-        except Exception as e:
-            raise _unexpected("save the conversation", e)
-
     @mcp_app.tool(title="Create memory bucket", annotations=_write(destructive=False, idempotent=False))
     async def create_memory_bucket(
         bucket_name: str,
     ) -> str:
         """
         Create a new, empty memory bucket (AI profile) for organizing saved
-        content. Returns the new bucket's ID, which save_memory and
-        save_conversation accept as profile_id.
+        content. Returns the new bucket's ID, which save_memory accepts as
+        profile_id.
 
         Args:
             bucket_name: A descriptive name for the new bucket (1-200
@@ -934,7 +870,7 @@ def register_tools(mcp_app):
             pid = data.get("id", "unknown")
             name = data.get("profileName", bucket_name)
 
-            return f"Memory bucket created successfully!\n\n- **Name:** {name}\n- **Bucket ID:** {pid}\n\nThis ID can be used with save_memory or save_conversation."
+            return f"Memory bucket created successfully!\n\n- **Name:** {name}\n- **Bucket ID:** {pid}\n\nThis ID can be used with save_memory."
 
         except ToolError:
             raise
@@ -1280,8 +1216,7 @@ def register_tools(mcp_app):
 
         Returns each version's id, version number(s), edit timestamp, who
         edited it, title at that point, and whether it can be restored right
-        now under the bucket owner's plan (with the upgrade plan needed when
-        it's outside the current window).
+        now within the bucket owner's restore window.
 
         Version numbers never change. Restoring an earlier version gives it a
         new, higher number and it keeps its old one, so an entry can list
@@ -1619,7 +1554,7 @@ def register_tools(mcp_app):
                     raise ToolError(f"Source memory cannot be copied right now: {err}")
                 raise _conflict_error(detail, context_id)
             if resp.status_code == 507:
-                raise ToolError("The target bucket's owner has no storage left. Free space or upgrade the plan, then retry.")
+                raise ToolError("The target bucket's owner has no storage left. Space has to be freed before this item can be copied there.")
             if resp.status_code not in (200, 202):
                 raise _backend_error(resp, "copy the item")
 
@@ -1845,7 +1780,7 @@ def register_tools(mcp_app):
                     raise ToolError("Could not derive a unique auto-name. Provide an explicit new_name.")
                 raise ToolError(f"{err or 'Concurrent change'}. Reload and retry.")
             if resp.status_code == 507:
-                raise ToolError("Not enough storage on the plan to duplicate this bucket. Free space or upgrade, then retry.")
+                raise ToolError("Not enough storage left to duplicate this bucket. Free some space, then retry.")
             if resp.status_code not in (200, 201, 202):
                 raise _backend_error(resp, "duplicate the bucket")
 

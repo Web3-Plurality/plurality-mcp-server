@@ -3,7 +3,8 @@ import json
 import time
 import httpx
 import jwt as pyjwt
-from plurality_mcp_server.config import http_client, HYDRA_ISSUER, MCP_RESOURCE_URL, BACKEND_API_URL, current_token, current_user_id
+from plurality_mcp_server.client_app import client_app
+from plurality_mcp_server.config import http_client, HYDRA_ISSUER, MCP_RESOURCE_URL, BACKEND_API_URL, current_client, current_token, current_user_id
 
 # ── PAT prefix used by Plurality personal access tokens ──
 PAT_PREFIX = "plur_pat_"
@@ -119,6 +120,8 @@ class JWTAuthMiddleware:
         headers_dict = {}
         for key, value in scope.get("headers", []):
             headers_dict[key.decode("latin-1").lower()] = value.decode("latin-1")
+
+        current_client.set(client_app(headers_dict.get("user-agent", "")))
 
         # Skip authentication for discovery, health, and DCR endpoints
         if path in ["/health", "/docs", "/openapi.json", "/register"] or \
