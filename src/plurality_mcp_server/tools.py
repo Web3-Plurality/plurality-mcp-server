@@ -245,6 +245,9 @@ def register_tools(mcp_app):
         List the authenticated user's memory buckets (AI profiles) together
         with the items inside each one.
 
+        Start here when the user names an item or bucket, asks what they have
+        saved, or wants to save something and a bucket must be chosen.
+
         Shows up to 10 items per bucket, newest first, and how many more there
         are. list_items_in_memory_bucket returns all items of one bucket.
 
@@ -429,6 +432,9 @@ def register_tools(mcp_app):
     ) -> str:
         """
         Search across the user's stored memory using semantic vector similarity.
+
+        Start here when looking for information on a topic and the item's name
+        is not known.
 
         Finds relevant content even when the query doesn't exactly match the
         stored text. Searches all owned and shared buckets by default, or only

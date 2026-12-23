@@ -5,6 +5,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from plurality_mcp_server.auth import JWTAuthMiddleware, prewarm_jwks
+from plurality_mcp_server.instructions import SERVER_INSTRUCTIONS
 from plurality_mcp_server.tools import REMOVED_TOOLS, register_tools
 
 
@@ -23,6 +24,7 @@ class MemoryMCP(FastMCP):
 # `name` is what clients see in serverInfo; it does not affect the /mcp path.
 mcp_app = MemoryMCP(
     name="AI Context Flow",
+    instructions=SERVER_INSTRUCTIONS,
     stateless_http=True,
     json_response=True,
     host="0.0.0.0",

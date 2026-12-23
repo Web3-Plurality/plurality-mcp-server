@@ -48,6 +48,38 @@ Works with Claude Desktop, Claude Code, ChatGPT, Cursor, and any MCP-compatible 
 
 ---
 
+## Add a system prompt
+
+The server sends short usage instructions when a client connects. Not every client passes them to the model. If your AI doesn't use your memory when you expect it to, add this text to your app's own instructions:
+
+```
+I use AI Context Flow as my memory across AI apps. It holds my projects, clients, documents, notes and earlier decisions, organized in buckets.
+
+When my request touches my work, a project, a person or something we decided before, check AI Context Flow before you answer or guess:
+- To find something on a topic, use search_memory. It works best with English queries.
+- To find something I name, or to see what I have saved, use get_user_memory_buckets.
+- Open the most relevant item with read_context before you rely on its details. For long items, read only the part you need.
+- Use what you find without asking me to repeat it, and tell me which item you used.
+- If my saved memory and what I tell you now disagree, ask me which is current.
+
+When I ask you to save something:
+- Save it to the bucket I name. If I name none, suggest the best fitting bucket or a new one, and check with me.
+- If an item on the same topic already exists, update it with replace_context_content instead of saving a copy.
+- Give it a short, clear title and keep related points in one item.
+
+If AI Context Flow is not connected, continue normally.
+```
+
+Where to add it:
+
+- **Chat apps (Claude, ChatGPT):** the custom instructions in your settings, or the instructions of a single project
+- **Claude Code:** `CLAUDE.md` in your project
+- **Cursor and other editors:** the rules for your project or user
+
+The text says how to save, not when. If you want a fixed rule, add your own line, for example "Ask me before you save anything" or "Save decisions to my Work bucket". It fits ChatGPT's 1,500-character limit for custom instructions.
+
+---
+
 ## Tools
 
 All 19 tools carry MCP annotations (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`). Every tool talks only to the AI Context Flow backend (`openWorldHint: false`). Clients such as Claude and ChatGPT run read-only tools without a prompt and ask for confirmation before destructive ones.
@@ -92,7 +124,7 @@ Destructive: these tools change or remove existing data, so clients ask for conf
 
 Failures come back as MCP tool errors (`isError: true`) with a short, actionable message. Invalid IDs and empty inputs are rejected before any backend call.
 
-Run `uv run python scripts/check_tool_metadata.py` to verify every tool has a title and the required annotations.
+Run `uv run python scripts/check_tool_metadata.py` to verify every tool has a title and the required annotations, and that the server instructions only name existing tools.
 
 ---
 
@@ -333,11 +365,12 @@ plurality-mcp-server/
 ├── .env.example                        # Environment template
 ├── src/plurality_mcp_server/
 │   ├── app.py                          # FastMCP app + middleware stack
+│   ├── instructions.py                 # Usage instructions sent to clients on connect
 │   ├── config.py                       # Env vars, shared HTTP client, context vars
 │   ├── auth.py                         # JWT validation via Hydra JWKS + scope check
 │   └── tools.py                        # MCP tool definitions (read + write)
 ├── scripts/
-│   ├── check_tool_metadata.py          # Verifies tool titles/annotations
+│   ├── check_tool_metadata.py          # Verifies tool titles/annotations and server instructions
 │   └── build_chatgpt_plugin.py         # Builds the ChatGPT plugin ZIP into dist/
 ├── chatgpt-plugin/                     # OpenAI plugin package (plugin.json, mcp.json, assets/)
 └── ory-hydra/

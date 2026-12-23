@@ -28,6 +28,8 @@ urls:
   login: http://localhost:3000/login
   consent: http://localhost:3000/consent
   logout: http://localhost:3000/logout
+  # Hydra sends failed or expired authorizations here instead of its own error page.
+  error: http://localhost:3000/connect-failed
 
 strategies:
   access_token: jwt
