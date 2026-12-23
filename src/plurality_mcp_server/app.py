@@ -1,16 +1,30 @@
 import asyncio
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from plurality_mcp_server.auth import JWTAuthMiddleware, prewarm_jwks
-from plurality_mcp_server.tools import register_tools
+from plurality_mcp_server.instructions import SERVER_INSTRUCTIONS
+from plurality_mcp_server.tools import REMOVED_TOOLS, register_tools
+
+
+class MemoryMCP(FastMCP):
+    """FastMCP that explains what to use when a removed tool is called."""
+
+    async def call_tool(self, name, arguments):
+        if name in REMOVED_TOOLS:
+            raise ToolError(REMOVED_TOOLS[name])
+        return await super().call_tool(name, arguments)
+
 
 # ── MCP app ──
-# host="0.0.0.0" for container networking; transport security is disabled
-# because JWT auth middleware is the real security gate.
-mcp_app = FastMCP(
-    name="mcp",
+# host="0.0.0.0" for container networking. Authentication is enforced by the
+# JWT/PAT auth middleware wrapped around the ASGI app below.
+# `name` is what clients see in serverInfo; it does not affect the /mcp path.
+mcp_app = MemoryMCP(
+    name="AI Context Flow",
+    instructions=SERVER_INSTRUCTIONS,
     stateless_http=True,
     json_response=True,
     host="0.0.0.0",
@@ -54,10 +68,11 @@ async def _app_with_jwks_prewarm(scope, receive, send):
         path = scope.get("path", "?")
         method = scope.get("method", "?")
         headers = {k.decode(): v.decode() for k, v in scope.get("headers", [])}
-        host = headers.get("host", "?")
+        # Never log any part of the Authorization header (PATs/JWTs).
         has_auth = "authorization" in headers
-        auth_preview = headers["authorization"][:30] + "..." if has_auth else "NONE"
-        print(f"[REQ] {method} {path} | host={host} | auth={auth_preview}", flush=True)
+        # The User-Agent shows which apps client_app.py does not recognise yet.
+        agent = "".join(c for c in headers.get("user-agent", "") if c.isprintable())[:80]
+        print(f"[REQ] {method} {path} | auth={'present' if has_auth else 'none'} | agent={agent or 'none'}", flush=True)
 
         # Capture the response status
         async def _send_wrapper(message):

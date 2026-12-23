@@ -18,3 +18,5 @@ http_client = httpx.AsyncClient(timeout=30.0, limits=httpx.Limits(max_connection
 # Tool functions read them to forward the JWT to backend API calls.
 current_token: contextvars.ContextVar[str] = contextvars.ContextVar('auth_token', default='')
 current_user_id: contextvars.ContextVar[str] = contextvars.ContextVar('user_id', default='')
+# Which AI app is calling, from its User-Agent (see client_app.py). Labels saved items.
+current_client: contextvars.ContextVar[str] = contextvars.ContextVar('client_app', default='unknown')

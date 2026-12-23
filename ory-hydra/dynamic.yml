@@ -56,6 +56,14 @@ http:
       service: mcp-server
       middlewares: ["cors"]
 
+    # OpenAI app domain verification — served by the Backend API from its
+    # OPENAI_APPS_CHALLENGE env var. Must win over the Hydra /.well-known catch-all.
+    openai-apps-challenge:
+      rule: "Path(`/.well-known/openai-apps-challenge`)"
+      entryPoints: ["mcp"]
+      service: backend-api
+      priority: 120
+
     # ── Hydra routes ───────────────────────────────────────────────────
 
     # All OAuth2 endpoints (token, auth, revoke, register, sessions, etc.)
