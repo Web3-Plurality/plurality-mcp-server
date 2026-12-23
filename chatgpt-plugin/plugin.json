@@ -33,7 +33,8 @@
           "Search my memory for my project notes",
           "Save the key points of this chat to my memory"
         ],
-        "logo": "./assets/logo.png"
+        "logo": "./assets/logo.png",
+        "composerIcon": "./assets/logo.png"
       },
       "review": {
         "test_cases": {
@@ -41,32 +42,32 @@
             {
               "description": "List the user's memory buckets",
               "prompt": "What memory buckets do I have in AI Context Flow?",
-              "tools_triggered": ["get_user_memory_buckets"],
-              "expected_behavior": "Lists the demo account's buckets, including 'Product Roadmap', with their items."
+              "tools_triggered": "get_user_memory_buckets",
+              "expected_behavior": "Calls get_user_memory_buckets and returns the demo account's bucket names and item counts, including Product Roadmap if present."
             },
             {
               "description": "Semantic search across memory",
               "prompt": "Search my memory for anything about the Q3 launch.",
-              "tools_triggered": ["search_memory"],
-              "expected_behavior": "Returns matching items from the 'Product Roadmap' bucket with short previews."
+              "tools_triggered": "search_memory",
+              "expected_behavior": "Calls search_memory with the user's Q3 launch query and returns matching items with previews grounded in the server response."
             },
             {
               "description": "Read a stored item in full",
               "prompt": "Open my Q3 launch plan note and summarize it.",
-              "tools_triggered": ["search_memory", "read_context"],
-              "expected_behavior": "Finds the note, reads its content, and gives a summary based only on that content."
+              "tools_triggered": "search_memory, read_context",
+              "expected_behavior": "Calls search_memory to locate the note, then read_context for its content; summarizes only the returned content."
             },
             {
               "description": "Save a new note to a chosen bucket",
               "prompt": "Save this to my Product Roadmap bucket: 'Beta feedback review is scheduled for next Tuesday.'",
-              "tools_triggered": ["get_user_memory_buckets", "save_memory"],
-              "expected_behavior": "Saves the note to 'Product Roadmap' and confirms with the new item's title."
+              "tools_triggered": "get_user_memory_buckets, save_memory",
+              "expected_behavior": "Calls get_user_memory_buckets to resolve Product Roadmap, then save_memory to save the quoted sentence there; confirms only after the tool reports success."
             },
             {
               "description": "Show version history of an item",
               "prompt": "Show me the edit history of my Q3 launch plan note.",
-              "tools_triggered": ["search_memory", "get_context_versions"],
-              "expected_behavior": "Lists the note's versions with dates and who edited each one."
+              "tools_triggered": "search_memory, get_context_versions",
+              "expected_behavior": "Calls search_memory to identify the Q3 launch plan note, then get_context_versions for that item's history; reports only returned version dates and editor data."
             }
           ],
           "negative": [
@@ -84,8 +85,9 @@
             }
           ]
         },
-        "demo_recording_url": "https://TODO-owner-input.invalid/ai-context-flow-demo",
-        "commerce": false
+        "demo_recording_url": "https://youtu.be/TNAJmu_twt8",
+        "commerce": true,
+        "commerce_description": "AI Context Flow has a freemium tier. When users reach the tier limits, they can purchase a subscription through Memory Studio billing."
       },
       "publication": {
         "countries": [],
