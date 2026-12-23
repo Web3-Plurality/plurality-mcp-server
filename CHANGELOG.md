@@ -1,3 +1,17 @@
+# [1.8.0](https://github.com/Web3-Plurality/plurality-mcp-server/compare/v1.7.0...v1.8.0) (2026-12-23)
+
+
+### Bug Fixes
+
+* **tools:** page reads while processing, clearer errors, owner in access list ([2f1c8e3](https://github.com/Web3-Plurality/plurality-mcp-server/commit/2f1c8e339a44334d4bb8225df2c22e047b0835c2))
+
+
+### Features
+
+* **mcp:** server instructions, "Start here" tool hints, system prompt in README ([aef2501](https://github.com/Web3-Plurality/plurality-mcp-server/commit/aef2501607b1553282b4ce6b54c4448a19232d31))
+* prepare mcp server for submission to claude and chatgpt directory ([f0e96b8](https://github.com/Web3-Plurality/plurality-mcp-server/commit/f0e96b8e31da607b969633895bd83f1bece25346))
+* **tools:** remove save_conversation, shorter bucket list, guidance for empty accounts ([7af7598](https://github.com/Web3-Plurality/plurality-mcp-server/commit/7af7598339af45fe272c40edffcd3dfdead57832))
+
 # [1.7.0](https://github.com/Web3-Plurality/plurality-mcp-server/compare/v1.6.0...v1.7.0) (2026-12-19)
 
 
